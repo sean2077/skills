@@ -54,12 +54,12 @@ appendFileSync(
 );
 
 const state = JSON.parse(readFileSync(statePath, "utf8"));
-if (args[0] !== "cli") {
+if (args[0] !== "cli" || args[1] !== "--no-auto-start") {
   process.stderr.write("unexpected subcommand");
   process.exit(2);
 }
 
-const sub = args[1];
+const sub = args[2];
 if (sub === "list") {
   if (state.fail_list) {
     process.stderr.write("cannot connect to mux");
@@ -332,11 +332,11 @@ class WeztermSenderTests(unittest.TestCase):
         calls = self.calls()
         self.assertEqual(
             [
-                ["cli", "list", "--format", "json"],
-                ["cli", "get-text", "--pane-id", "12"],
-                ["cli", "send-text", "--pane-id", "12"],
-                ["cli", "send-text", "--no-paste", "--pane-id", "12"],
-                ["cli", "get-text", "--pane-id", "12"],
+                ["cli", "--no-auto-start", "list", "--format", "json"],
+                ["cli", "--no-auto-start", "get-text", "--pane-id", "12"],
+                ["cli", "--no-auto-start", "send-text", "--pane-id", "12"],
+                ["cli", "--no-auto-start", "send-text", "--no-paste", "--pane-id", "12"],
+                ["cli", "--no-auto-start", "get-text", "--pane-id", "12"],
             ],
             [c["argv"] for c in calls],
         )
@@ -369,7 +369,7 @@ class WeztermSenderTests(unittest.TestCase):
                     "--pane", "12", "--socket", self.socket, "-", text="hello"
                 )
                 self.assert_json_result(res, "refused_shell_active", 1)
-                self.assertFalse(any(c["argv"][1] == "send-text" for c in self.calls()))
+                self.assertFalse(any(c["argv"][2] == "send-text" for c in self.calls()))
 
     @unittest.skipIf(os.name == "nt", "POSIX ps Tier 2 is Unix-only; Windows fails closed")
     def test_tier2_unix_ps_allows_harness_and_rejects_shells_and_unknown(self):
@@ -467,7 +467,7 @@ class WeztermSenderTests(unittest.TestCase):
                 self.assert_json_result(chk, "prompt_blocked", 1)
                 send = self.run_sender("--pane", "12", "--socket", self.socket, "-", text="hello")
                 self.assert_json_result(send, "prompt_blocked", 1)
-                self.assertFalse(any(c["argv"][1] == "send-text" for c in self.calls()))
+                self.assertFalse(any(c["argv"][2] == "send-text" for c in self.calls()))
 
     def test_busy_screen_check_and_allow_busy(self):
         self.register_pane("12", "claude")
@@ -498,7 +498,7 @@ class WeztermSenderTests(unittest.TestCase):
                 self.write_wez_state(**state_overrides)
                 res = self.run_sender("--pane", "12", "--socket", self.socket, "-", text="hello")
                 self.assert_json_result(res, "unconfirmed", 2)
-                send_calls = [c for c in self.calls() if c["argv"][1] == "send-text"]
+                send_calls = [c for c in self.calls() if c["argv"][2] == "send-text"]
                 self.assertEqual(expected_send_calls, len(send_calls))
 
 

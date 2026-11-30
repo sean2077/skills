@@ -76,15 +76,16 @@ appendFileSync(capturePath, JSON.stringify({
   stdin: stdinText,
 }) + "\n");
 const state = JSON.parse(readFileSync(statePath, "utf8"));
-if (args[1] === "list") {
+const sub = args[1] === "--no-auto-start" ? args[2] : args[1];
+if (sub === "list") {
   process.stdout.write(JSON.stringify(state.panes || []));
   process.exit(0);
 }
-if (args[1] === "get-text") {
+if (sub === "get-text") {
   process.stdout.write(state.current_screen ?? state.screen ?? "❯ \n  bypass permissions on\n");
   process.exit(0);
 }
-if (args[1] === "send-text") {
+if (sub === "send-text") {
   if (args.includes("--no-paste")) {
     state.current_screen = (state.current_screen ?? state.screen ?? "") + "\n❯ submitted\n";
     writeFileSync(statePath, JSON.stringify(state));
@@ -287,6 +288,129 @@ class PaneRegistryTests(unittest.TestCase):
         self.assertEqual("10", json.loads(cli_self.stdout)["pane_id"])
         self.assertNotIn(CC_TOKEN, cli_self.stdout)
 
+    def test_callback_dir_and_arm_agent_callback_contract(self):
+        res = self.eval_registry(f"""
+        const rootDir = {json.dumps(str(self.panes_dir))};
+        const dirs = {{
+          override: reg.callbackDir({{ env: {{ AGENT_PANES_DIR: "/custom/dir" }}, platform: "linux" }}),
+          win: reg.callbackDir({{ env: {{ LOCALAPPDATA: "C:\\\\Users\\\\a\\\\AppData\\\\Local" }}, platform: "win32", homeDir: "C:\\\\Users\\\\a" }}),
+          darwin: reg.callbackDir({{ env: {{}}, platform: "darwin", homeDir: "/Users/a" }}),
+          linux: reg.callbackDir({{ env: {{ XDG_RUNTIME_DIR: "/run/user/1000" }}, platform: "linux", homeDir: "/home/a" }}),
+        }};
+        const paneCb = reg.armAgentCallback({{
+          instanceKey: "gui-sock-main",
+          paneId: "7",
+          target: {{ pane: "2", socket: "/run/user/1000/wezterm/gui-sock-main", session: "", name: "" }},
+          senderLabel: "exec-t1 (pane 7)",
+          resultFile: "/abs/path/to/RESULT.md",
+          fallbackTerminal: false,
+          skillsDir: "/abs/path/to/skills/agent-messaging",
+          armedAt: 1796033000000,
+          rootDir,
+        }});
+        const sessCb = reg.armAgentCallback({{
+          sessionId: "sess/with:chars-9",
+          target: {{ pane: "2", socket: "/run/user/1000/wezterm/gui-sock-main" }},
+          senderLabel: "worker-9",
+          rootDir,
+        }});
+        const listed = reg.listRegisteredPanes({{ rootDir }});
+        console.log(JSON.stringify({{ dirs, paneCb, sessCb, listedCount: listed.length }}));
+        """)
+        self.assertEqual("/custom/dir/_callbacks", res["dirs"]["override"])
+        self.assertEqual(r"C:\Users\a\AppData\Local\agent-panes\_callbacks", res["dirs"]["win"])
+        self.assertEqual("/Users/a/Library/Caches/agent-panes/_callbacks", res["dirs"]["darwin"])
+        self.assertEqual("/run/user/1000/agent-panes/_callbacks", res["dirs"]["linux"])
+        self.assertEqual(0, res["listedCount"], "_callbacks dir must not appear as registered panes")
+
+        pane_path = Path(res["paneCb"]["path"])
+        self.assertEqual("pane__gui-sock-main__7.json", pane_path.name)
+        self.assertEqual("_callbacks", pane_path.parent.name)
+        pane_data = json.loads(pane_path.read_text(encoding="utf-8"))
+        self.assertEqual({
+            "version": 1,
+            "target": {
+                "pane": "2",
+                "socket": "/run/user/1000/wezterm/gui-sock-main",
+                "session": "",
+                "name": "",
+            },
+            "sender_label": "exec-t1 (pane 7)",
+            "result_file": "/abs/path/to/RESULT.md",
+            "fallback_terminal": False,
+            "skills_dir": "/abs/path/to/skills/agent-messaging",
+            "armed_at": 1796033000000,
+        }, pane_data)
+
+        sess_path = Path(res["sessCb"]["path"])
+        self.assertEqual("session__sess_with_chars-9.json", sess_path.name)
+        if os.name != "nt":
+            self.assertEqual(0o600, pane_path.stat().st_mode & 0o777)
+            self.assertEqual(0o600, sess_path.stat().st_mode & 0o777)
+
+    def test_extract_last_assistant_text_claude_agy_and_progressive_tail(self):
+        fake_home = self.work / "home"
+        # 1. Claude Code JSONL with thinking, tool_use, sidechain, and grouped text blocks
+        cc_proj = fake_home / ".claude" / "projects" / "my-proj"
+        cc_proj.mkdir(parents=True)
+        cc_file = cc_proj / "cc-sess-1.jsonl"
+        cc_lines = [
+            json.dumps({"type": "user", "message": {"role": "user", "content": "Run checks"}}),
+            json.dumps({"type": "assistant", "isSidechain": False, "message": {"id": "m1", "role": "assistant", "content": [{"type": "thinking", "thinking": "secret thought"}]}}),
+            json.dumps({"type": "assistant", "isSidechain": False, "message": {"id": "m1", "role": "assistant", "content": [{"type": "text", "text": "Part 1: tests passed."}]}}),
+            json.dumps({"type": "assistant", "isSidechain": False, "message": {"id": "m1", "role": "assistant", "content": [{"type": "text", "text": "Part 2: ready for review."}]}}),
+            json.dumps({"type": "assistant", "isSidechain": True, "message": {"id": "m-side", "role": "assistant", "content": [{"type": "text", "text": "Sidechain must be ignored"}]}}),
+            json.dumps({"type": "assistant", "isSidechain": False, "message": {"id": "m2", "role": "assistant", "content": [{"type": "thinking", "thinking": "next thought"}, {"type": "tool_use", "name": "Bash"}]}}),
+        ]
+        cc_file.write_text("\n".join(cc_lines) + "\n", encoding="utf-8")
+
+        # 2. Antigravity transcript_full.jsonl (preferred) + fallback transcript.jsonl
+        agy_logs_1 = fake_home / ".gemini" / "antigravity-cli" / "brain" / "agy-conv-1" / ".system_generated" / "logs"
+        agy_logs_1.mkdir(parents=True)
+        (agy_logs_1 / "transcript_full.jsonl").write_text("\n".join([
+            json.dumps({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "Do work"}),
+            json.dumps({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "thinking": "hidden plan", "content": "Full agy final answer.", "tool_calls": []}),
+            json.dumps({"step_index": 2, "source": "MODEL", "type": "PLANNER_RESPONSE", "thinking": "only thinking", "tool_calls": [{"name": "run"}]}),
+            json.dumps({"step_index": 3, "source": "MODEL", "type": "GENERIC", "content": "Created At: tool stdout must be skipped"}),
+        ]) + "\n", encoding="utf-8")
+        (agy_logs_1 / "transcript.jsonl").write_text(
+            json.dumps({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": "Compact fallback"}) + "\n",
+            encoding="utf-8",
+        )
+
+        agy_logs_2 = fake_home / ".gemini" / "antigravity-cli" / "brain" / "agy-conv-2" / ".system_generated" / "logs"
+        agy_logs_2.mkdir(parents=True)
+        (agy_logs_2 / "transcript.jsonl").write_text(
+            json.dumps({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": "Fallback transcript.jsonl answer"}) + "\n",
+            encoding="utf-8",
+        )
+
+        # 3. Large >90 KiB JSONL where assistant text is buried >70 KiB back behind tool outputs
+        big_file = self.work / "big-cc.jsonl"
+        big_lines = [
+            json.dumps({"type": "assistant", "message": {"id": "m-old", "role": "assistant", "content": [{"type": "text", "text": "Buried assistant report behind large tool output"}]}}),
+        ]
+        for idx in range(10):
+            big_lines.append(json.dumps({"type": "user", "message": {"role": "user", "content": f"tool-{idx}-" + ("z" * 8000)}}))
+        big_file.write_text("\n".join(big_lines) + "\n", encoding="utf-8")
+
+        res = self.eval_registry(f"""
+        const homeDir = {json.dumps(str(fake_home))};
+        const rootDir = {json.dumps(str(self.panes_dir))};
+        console.log(JSON.stringify({{
+          cc: reg.extractLastAssistantText({{ env: {{ CLAUDE_CODE_SESSION_ID: "cc-sess-1" }}, homeDir, rootDir }}),
+          agyFull: reg.extractLastAssistantText({{ env: {{ ANTIGRAVITY_CONVERSATION_ID: "agy-conv-1" }}, homeDir, rootDir }}),
+          agyFallback: reg.extractLastAssistantText({{ env: {{ ANTIGRAVITY_CONVERSATION_ID: "agy-conv-2" }}, homeDir, rootDir }}),
+          bigTail: reg.extractLastAssistantText({{ transcriptPath: {json.dumps(str(big_file))}, homeDir, rootDir }}),
+          missing: reg.extractLastAssistantText({{ transcriptPath: {json.dumps(str(self.work / "absent.jsonl"))}, homeDir, rootDir }}),
+        }}));
+        """)
+        self.assertEqual("Part 1: tests passed.\nPart 2: ready for review.", res["cc"])
+        self.assertEqual("Full agy final answer.", res["agyFull"])
+        self.assertEqual("Fallback transcript.jsonl answer", res["agyFallback"])
+        self.assertEqual("Buried assistant report behind large tool output", res["bigTail"])
+        self.assertIsNone(res["missing"])
+
 
 class SendPaneRouterTests(unittest.TestCase):
     def setUp(self):
@@ -413,10 +537,13 @@ class SendPaneRouterTests(unittest.TestCase):
                 proc.communicate(timeout=5)
 
     def start_agy_http(self, run_state="RUN_STATE_IDLE"):
+        requests = []
+
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self):
                 length = int(self.headers.get("Content-Length", "0"))
                 body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+                requests.append({"path": self.path, "body": body})
                 data = json.dumps({
                     "id": body.get("conversationId"),
                     "annotations": {"title": "Agy Peer"},
@@ -436,7 +563,7 @@ class SendPaneRouterTests(unittest.TestCase):
         thread.start()
         self.addCleanup(lambda: (server.shutdown(), server.server_close(), thread.join(3)))
         host, port = server.server_address
-        return f"{host}:{port}"
+        return f"{host}:{port}", requests
 
     def test_list_and_peers_hide_tokens_and_filter_dead(self):
         dead_pid = get_dead_pid()
@@ -499,8 +626,8 @@ class SendPaneRouterTests(unittest.TestCase):
                 {"type": "user", "message": {"role": "user", "content": TEXT}},
             ], frames)
 
-    def test_route_agy_native_check_send_and_large_advisory(self):
-        addr = self.start_agy_http("RUN_STATE_RUNNING")
+    def test_route_agy_native_check_send_require_idle_and_large_advisory(self):
+        addr, reqs = self.start_agy_http("RUN_STATE_RUNNING")
         self.register("21", "agy", session_id="conv-21", session_name="peer-agy", native={
             "ls_address": addr,
             "csrf_token": AGY_CSRF,
@@ -514,16 +641,30 @@ class SendPaneRouterTests(unittest.TestCase):
         self.assertEqual("running", chk_data["status"])
         self.assertEqual("RUN_STATE_RUNNING", chk_data["runState"])
         self.assertEqual("agy", chk_data["route"])
+        self.assertEqual(1, len(reqs))
 
-        # Normal message (<= 2048 bytes): no advisory
+        # Ordinary send skips GetConversation HTTP RTT (fast 1-hop) and has no advisory for <= 2048 bytes
+        reqs.clear()
         sent = self.run_router("--pane", "21", "--socket", self.socket, "-", text=TEXT)
         self.assertEqual(0, sent.returncode, sent.stderr)
         self.assert_no_secrets(sent)
         sent_data = json.loads(sent.stdout)
         self.assertEqual("submitted", sent_data["status"])
         self.assertEqual("agy", sent_data["route"])
-        self.assertEqual("RUN_STATE_RUNNING", sent_data["runState"])
+        self.assertNotIn("runState", sent_data)
         self.assertNotIn("advisory", sent_data)
+        self.assertEqual([], reqs, "Ordinary send-pane to agy must not incur GetConversation HTTP RTT")
+        self.assertEqual([], self.wez_calls())
+
+        # --require-idle refuses busy agy target and never falls back to WezTerm even with --fallback-terminal
+        busy = self.run_router(
+            "--name", "peer-agy", "--require-idle", "--fallback-terminal", "-", text="wait",
+        )
+        self.assertEqual(1, busy.returncode)
+        busy_data = json.loads(busy.stderr)
+        self.assertEqual("busy", busy_data["status"])
+        self.assertEqual("RUN_STATE_RUNNING", busy_data["runState"])
+        self.assertEqual(1, len(reqs))
         self.assertEqual([], self.wez_calls())
 
         # Large message (> 2048 bytes): includes advisory unless --inline-large is passed
@@ -621,6 +762,220 @@ class SendPaneRouterTests(unittest.TestCase):
         data = json.loads(res_yes.stdout)
         self.assertEqual("submitted", data["status"])
         self.assertEqual("wezterm", data["route"])
+
+    def test_from_transcript_claude_and_agy(self):
+        fake_home = self.work / "tx-home"
+        cc_dir = fake_home / ".claude" / "projects" / "p1"
+        cc_dir.mkdir(parents=True)
+        (cc_dir / "sender-cc.jsonl").write_text("\n".join([
+            json.dumps({"type": "assistant", "message": {"id": "m1", "role": "assistant", "content": [{"type": "thinking", "thinking": "private"}]}}),
+            json.dumps({"type": "assistant", "message": {"id": "m1", "role": "assistant", "content": [{"type": "text", "text": "CC latest report OK"}]}}),
+        ]) + "\n", encoding="utf-8")
+
+        agy_dir = fake_home / ".gemini" / "antigravity-cli" / "brain" / "sender-agy" / ".system_generated" / "logs"
+        agy_dir.mkdir(parents=True)
+        (agy_dir / "transcript_full.jsonl").write_text("\n".join([
+            json.dumps({"source": "MODEL", "type": "PLANNER_RESPONSE", "thinking": "hidden", "content": "AGY latest summary OK"}),
+            json.dumps({"source": "MODEL", "type": "GENERIC", "content": "tool stdout noise"}),
+        ]) + "\n", encoding="utf-8")
+
+        # 1. Auto-detect CC sender via CLAUDE_CODE_SESSION_ID -> deliver in-process to CC receiver
+        with self.claude_receiver() as (cc_sock, proc, capture):
+            self.register("20", "claude", session_id="recv-cc", session_name="exec-cc", native={
+                "messaging_socket": cc_sock,
+                "messaging_token": CC_TOKEN,
+            })
+            env = self.env.copy()
+            env["HOME"] = str(fake_home)
+            env["USERPROFILE"] = str(fake_home)
+            env["CLAUDE_CONFIG_DIR"] = str(fake_home / ".claude")
+            env["CLAUDE_CODE_SESSION_ID"] = "sender-cc"
+            res = self.run_router("--name", "exec-cc", "--from-transcript", env=env)
+            self.assertEqual(0, res.returncode, res.stderr)
+            proc.communicate(timeout=10)
+            frames = [json.loads(line) for line in capture.read_bytes().splitlines()]
+            self.assertEqual("CC latest report OK", frames[-1]["message"]["content"])
+
+        # 2. Auto-detect agy sender via ANTIGRAVITY_CONVERSATION_ID -> deliver to agy receiver
+        self.register("21", "agy", session_id="recv-agy", session_name="peer-agy", native={
+            "ls_address": "127.0.0.1:43219",
+            "csrf_token": AGY_CSRF,
+            "conversation_id": "recv-agy",
+        })
+        env2 = self.env.copy()
+        env2["ANTIGRAVITY_CLI_DATA_DIR"] = str(fake_home / ".gemini" / "antigravity-cli")
+        env2["ANTIGRAVITY_CONVERSATION_ID"] = "sender-agy"
+        res2 = self.run_router("--name", "peer-agy", "--from-transcript", env=env2)
+        self.assertEqual(0, res2.returncode, res2.stderr)
+        calls = self.agy_calls()
+        self.assertEqual("AGY latest summary OK", calls[-1]["argv"][-1])
+
+        # 3. Missing transcript fails cleanly with not_sent
+        res_missing = self.run_router(
+            "--name", "peer-agy", "--from-transcript", "--transcript-path", str(self.work / "none.jsonl"),
+        )
+        self.assertEqual(1, res_missing.returncode)
+        self.assertEqual("not_sent", json.loads(res_missing.stderr)["status"])
+
+    def test_auto_file_pointer_and_explicit_file_pointer(self):
+        spill_dir = self.work / "spills"
+        self.register("21", "agy", session_id="conv-21", session_name="peer-agy", native={
+            "ls_address": "127.0.0.1:43219",
+            "csrf_token": AGY_CSRF,
+            "conversation_id": "conv-21",
+        })
+
+        # Long message exceeds --spill-bytes 200 -> atomically spills and sends pointer + summary
+        long_lines = [f"Line {i}: details about milestone {i}" for i in range(1, 20)]
+        long_text = "\n".join(long_lines) + "\n"
+        res_spill = self.run_router(
+            "--name", "peer-agy", "--auto-file-pointer",
+            "--spill-bytes", "200", "--spill-dir", str(spill_dir),
+            "-", text=long_text,
+        )
+        self.assertEqual(0, res_spill.returncode, res_spill.stderr)
+        data = json.loads(res_spill.stdout)
+        self.assertIn("spilled_to", data)
+        self.assertEqual(len(long_text.encode("utf-8")), data["original_bytes"])
+        self.assertNotIn("advisory", data)
+        spilled_path = Path(data["spilled_to"])
+        self.assertTrue(spilled_path.is_file())
+        self.assertEqual(long_text, spilled_path.read_text(encoding="utf-8"))
+        if os.name != "nt":
+            self.assertEqual(0o600, spilled_path.stat().st_mode & 0o777)
+
+        delivered = self.agy_calls()[-1]["argv"][-1]
+        self.assertIn(f"[Full message ({len(long_text.encode('utf-8'))} bytes) saved to: {spilled_path}]", delivered)
+        self.assertIn("Line 1:", delivered)
+        self.assertIn("Line 5:", delivered)
+        self.assertNotIn("Line 6:", delivered)
+
+        # Short message <= 200 bytes -> stays inline, no new spill file
+        before_count = len(list(spill_dir.iterdir()))
+        res_short = self.run_router(
+            "--name", "peer-agy", "--auto-file-pointer",
+            "--spill-bytes", "200", "--spill-dir", str(spill_dir),
+            "-", text="short msg",
+        )
+        self.assertEqual(0, res_short.returncode, res_short.stderr)
+        self.assertNotIn("spilled_to", json.loads(res_short.stdout))
+        self.assertEqual("short msg", self.agy_calls()[-1]["argv"][-1])
+        self.assertEqual(before_count, len(list(spill_dir.iterdir())))
+
+        # Explicit --file-pointer with --summary
+        report = self.work / "REPORT.md"
+        report.write_text("SECRET BODY NOT INLINED\n" * 50, encoding="utf-8")
+        res_ptr = self.run_router(
+            "--name", "peer-agy", "--file-pointer", str(report),
+            "--summary", "All 12 checks passed",
+        )
+        self.assertEqual(0, res_ptr.returncode, res_ptr.stderr)
+        ptr_delivered = self.agy_calls()[-1]["argv"][-1]
+        self.assertIn(str(report.resolve()), ptr_delivered)
+        self.assertIn("Summary: All 12 checks passed", ptr_delivered)
+        self.assertNotIn("SECRET BODY NOT INLINED", ptr_delivered)
+
+        # Missing --file-pointer fails before send
+        res_bad = self.run_router("--name", "peer-agy", "--file-pointer", str(self.work / "missing.md"))
+        self.assertEqual(1, res_bad.returncode)
+        self.assertEqual("not_sent", json.loads(res_bad.stderr)["status"])
+
+    def test_arm_reply_to_and_quiet_output(self):
+        result_file = self.work / "T1-RESULT.md"
+        with self.claude_receiver() as (cc_sock, proc, _capture):
+            self.register("20", "claude", session_id="exec-sess-20", session_name="exec-cc", native={
+                "messaging_socket": cc_sock,
+                "messaging_token": CC_TOKEN,
+            })
+            res = self.run_router(
+                "--name", "exec-cc",
+                "--arm-reply-to", "2",
+                "--reply-socket", self.socket,
+                "--result-file", str(result_file),
+                "--quiet",
+                "-", text="Please run tests",
+            )
+            self.assertEqual(0, res.returncode, res.stderr)
+            self.assertEqual("", res.stderr)
+            self.assertEqual("ok route=claude pane=20 callback=armed", res.stdout.strip())
+            proc.communicate(timeout=10)
+
+        cb_path = self.panes_dir / "_callbacks" / "session__exec-sess-20.json"
+        self.assertTrue(cb_path.is_file())
+        cb_data = json.loads(cb_path.read_text(encoding="utf-8"))
+        self.assertEqual(1, cb_data["version"])
+        self.assertEqual("2", cb_data["target"]["pane"])
+        self.assertEqual(self.socket, cb_data["target"]["socket"])
+        self.assertEqual("exec-cc (pane 20)", cb_data["sender_label"])
+        self.assertEqual(str(result_file.resolve()), cb_data["result_file"])
+        self.assertFalse(cb_data["fallback_terminal"])
+
+        # Pre-send failure cleans up callback file
+        cb_path.unlink()
+        self.register("25", "claude", session_id="fail-sess-25", session_name="dead-inbox", native={
+            "messaging_socket": str(self.work / "no-such.sock"),
+            "messaging_token": CC_TOKEN,
+        })
+        res_fail = self.run_router(
+            "--name", "dead-inbox", "--arm-reply-to", "2", "--reply-socket", self.socket,
+            "-", text="will fail",
+        )
+        self.assertEqual(1, res_fail.returncode)
+        self.assertFalse((self.panes_dir / "_callbacks" / "session__fail-sess-25.json").exists())
+
+        # Quiet --list and --check
+        res_list = self.run_router("--list", "-q")
+        self.assertEqual(0, res_list.returncode, res_list.stderr)
+        self.assertIn("pane=20 harness=claude name=exec-cc", res_list.stdout)
+
+        addr, _ = self.start_agy_http("RUN_STATE_IDLE")
+        self.register("21", "agy", session_id="conv-21", session_name="peer-agy", native={
+            "ls_address": addr, "csrf_token": AGY_CSRF, "conversation_id": "conv-21",
+        })
+        res_chk = self.run_router("--name", "peer-agy", "--check", "-q")
+        self.assertEqual(0, res_chk.returncode, res_chk.stderr)
+        self.assertEqual("ok route=agy status=idle pane=21", res_chk.stdout.strip())
+
+    def test_explicit_transcript_prefers_full_sibling_and_resolve_wezterm_binary(self):
+        logs_dir = self.work / "agy-explicit"
+        logs_dir.mkdir(parents=True)
+        compact = logs_dir / "transcript.jsonl"
+        full = logs_dir / "transcript_full.jsonl"
+        compact.write_text(
+            json.dumps({"source": "MODEL", "type": "PLANNER_RESPONSE", "content": "truncated"}) + "\n",
+            encoding="utf-8",
+        )
+        full.write_text(
+            json.dumps({"source": "MODEL", "type": "DIRECT_RESPONSE", "content": "full untruncated body"}) + "\n",
+            encoding="utf-8",
+        )
+        fake_wez_dir = self.work / "wez-bin"
+        fake_wez_dir.mkdir(parents=True)
+        fake_wez = fake_wez_dir / ("wezterm.exe" if os.name == "nt" else "wezterm")
+        fake_wez.write_text("bin", encoding="utf-8")
+
+        out = subprocess.run(
+            [
+                NODE,
+                "--input-type=module",
+                "-e",
+                f"""
+                import * as reg from {json.dumps(REGISTRY.as_uri())};
+                console.log(JSON.stringify({{
+                  extracted: reg.extractLastAssistantText({{ transcriptPath: {json.dumps(str(compact))} }}),
+                  resolvedFromDir: reg.resolveWeztermBinary({{ WEZTERM_EXECUTABLE_DIR: {json.dumps(str(fake_wez_dir))} }}),
+                  resolvedFallback: reg.resolveWeztermBinary({{}}, "darwin", "/nonexistent-home"),
+                }}));
+                """,
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        data = json.loads(out.stdout)
+        self.assertEqual("full untruncated body", data["extracted"])
+        self.assertEqual(str(fake_wez), data["resolvedFromDir"])
+        self.assertIn("wezterm", data["resolvedFallback"])
 
 
 if __name__ == "__main__":

@@ -37,15 +37,24 @@ Check a target or send by `--pane <id>`, `--name <session>`, or `--session <id>`
 ```bash
 node "$SKILL_DIR/scripts/send-pane.mjs" --name exec-task --check
 node "$SKILL_DIR/scripts/send-pane.mjs" --name exec-task /path/to/message.txt
-printf '%s' 'Short update' | node "$SKILL_DIR/scripts/send-pane.mjs" --pane 12 -
+printf '%s' 'Short update' | node "$SKILL_DIR/scripts/send-pane.mjs" --pane 12 --quiet -
 ```
+
+Token-saving and coordination flags:
+
+- `--from-transcript [--transcript-path <path>]`: reads the sender's own latest public assistant text directly from its Claude Code JSONL or Antigravity `transcript_full.jsonl` (fallback `transcript.jsonl`) via bounded tail reads (64 KiB → 4 MiB, skipping thinking/tool calls) so the sender never regenerates a message twice.
+- `--file-pointer <path> [--summary "<1-line>"]`: sends a short pointer with byte size and absolute path to an existing file without loading the file into context.
+- `--auto-file-pointer [--spill-bytes <N>] [--spill-dir <dir>]`: if UTF-8 byte length exceeds `--spill-bytes` (default `2048`), atomically writes (`0600`) the full text to `<spill-dir>/msg-<ts>-<rand>.md` (default `~/tmp/handoff/auto`) and delivers a compact pointer + 5-line/400-char summary.
+- `--arm-reply-to <pane_id> [--reply-socket <sock>] [--result-file <path>]`: arms a one-shot callback file (`0600`, atomic rename) under `<root>/_callbacks/` (`session__<safe_session_id>.json` for registered sessions, `pane__<instance_key>__<pane_id>.json` otherwise) so the receiver's Stop hook can notify the caller automatically without polling.
+- `--require-idle`: for `agy` targets, probes `GetConversation` first and refuses `running`/`cancelling` targets with exit 1 (`status: "busy"`).
+- `--quiet` / `-q`: outputs one compact status line on success (e.g. `ok route=claude pane=7`) instead of full JSON.
 
 Routing rules:
 
 - Always refuses self-targeting (by pane+socket, session ID, conversation ID, or messaging socket).
-- Routes natively first: `claude` invokes `send-claude.mjs` with `TARGET_CC_SOCKET`/`TARGET_CC_TOKEN` in child env; `agy` invokes `send-agy.mjs` with `TARGET_AGY_*` in child env.
-- Terminal fallback is opt-in via `--fallback-terminal` and runs **only** when native credentials are missing or native delivery failed before submission (`status: "not_sent"`, exit 1). It **never** falls back after `status: "unconfirmed"` (exit 2).
-- When the message exceeds 2048 bytes and the route is `agy` or `wezterm`, the success JSON includes an `advisory` recommending a file-pointer message (write the brief to a file and send its path). Pass `--inline-large` to silence the advisory; OS command-line limits for `agy` (32,767 chars on Windows) still apply.
+- Routes natively **in-process** (direct ESM imports, zero double-Node startup): `claude` calls `sendClaudeInbox`; `agy` calls `sendAgyMessage` / `probeAgyConversation`.
+- Terminal fallback is opt-in via `--fallback-terminal` and runs **only** when native credentials are missing or native delivery failed before submission (`status: "not_sent"`, exit 1). It **never** falls back after `status: "unconfirmed"` (exit 2) or `--require-idle` `status: "busy"`.
+- When the delivered message exceeds 2048 bytes and the route is `agy` or `wezterm`, the success JSON includes an `advisory` recommending a file-pointer message (use `--auto-file-pointer` to spill automatically or `--inline-large` to silence); OS command-line limits for `agy` (32,767 chars on Windows) still apply.
 
 ## Guarded WezTerm terminal fallback
 

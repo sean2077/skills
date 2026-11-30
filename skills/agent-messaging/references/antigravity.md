@@ -52,7 +52,10 @@ printf '%s' 'Message text' | node "$SKILL_DIR/scripts/send-agy.mjs" -
 
 With no argument, use exported `MESSAGE`. A file or stdin takes precedence; BOM, CRLF/LF and trailing newlines are preserved. Invalid file/stdin UTF-8 and NUL text fail before launching the native client. Use file/stdin for exact input because the host may already have replaced invalid bytes in environment variables.
 
-Before launching `agy`, the sender performs a bounded optional `GetConversation` probe. When supported, the success JSON includes the observed `runState`; when unsupported or unreachable (for example an older server), it fails open and still invokes native `agy`.
+Ordinary sends skip the `GetConversation` HTTP round-trip and invoke native `agy` in one hop for lower latency:
+
+- Pass `--require-idle` to probe `GetConversation` before sending and fail closed without launching `agy` if the conversation is `running` or `cancelling` (exit 1, `status: "busy"`) or if the language server is unreachable (exit 1, `status: "unreachable"`).
+- Pass `--probe` to run an optional fail-open `GetConversation` probe that attaches `runState` to the success JSON when supported.
 
 The sender invokes `agy agentapi send-message -- CONVERSATION_ID CONTENT` once, with a separate argument for the full text and no shell. It maps the receiver's address/token into the child environment and removes inherited conversation/project/trajectory identity and source-step metadata so another server's context is not reused. Include a sender identity or return address in the message when needed.
 
@@ -62,7 +65,9 @@ Use `AGY_BIN` for a native executable at a non-default path; on Windows the defa
 
 | JSON `status` | Exit | Meaning |
 |---|---|---|
-| `submitted` | 0 | The native client reported success (includes `runState` when pre-send probe succeeded); model reading/handling is not confirmed. |
+| `submitted` | 0 | The native client reported success (includes `runState` when `--require-idle` or `--probe` succeeded); model reading/handling is not confirmed. |
+| `busy` | 1 | `--require-idle` observed `RUN_STATE_RUNNING` or `RUN_STATE_CANCELLING`; nothing was sent. |
+| `unreachable` | 1 | `--check` or `--require-idle` could not reach `ConversationService/GetConversation`; nothing was sent. |
 | `not_sent` | 1 | Input/target validation or client launch failed before native submission. |
 | `unconfirmed` | 2 | The launched client failed, was interrupted, or exceeded 10 seconds; delivery may have occurred. |
 

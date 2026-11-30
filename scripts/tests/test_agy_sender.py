@@ -417,7 +417,25 @@ class AgySenderTests(unittest.TestCase):
         del env["TARGET_AGY_CSRF_TOKEN"]
         self.assert_not_launched(self.run_sender("--check", env=env))
 
-    def test_send_includes_probed_run_state_and_fails_open_on_unsupported_server(self):
+    def test_default_send_skips_probe_http_round_trip(self):
+        addr, reqs = self.start_http_fixture(lambda _req: (
+            200,
+            {"id": CONVERSATION, "state": {"runState": "RUN_STATE_IDLE"}},
+            0,
+        ))
+        env = self.env.copy()
+        env["TARGET_AGY_LS_ADDRESS"] = addr
+        env["MESSAGE"] = TEXT
+        result = self.run_sender(env=env)
+        self.assert_status(result, "submitted", 0)
+        self.assertNotIn("runState", json.loads(result.stdout))
+        self.assertEqual([], reqs, "Ordinary send must skip GetConversation HTTP RTT")
+        calls = self.calls()
+        self.assertEqual(1, len(calls))
+        self.assertEqual(addr, calls[0]["address"])
+        self.assertEqual(["send-message", "--", CONVERSATION, TEXT], calls[0]["argv"])
+
+    def test_probe_flag_includes_run_state_and_fails_open_on_unsupported_server(self):
         addr_ok, reqs_ok = self.start_http_fixture(lambda _req: (
             200,
             {"id": CONVERSATION, "state": {"runState": "RUN_STATE_RUNNING"}},
@@ -426,7 +444,7 @@ class AgySenderTests(unittest.TestCase):
         env = self.env.copy()
         env["TARGET_AGY_LS_ADDRESS"] = addr_ok
         env["MESSAGE"] = TEXT
-        result = self.run_sender(env=env)
+        result = self.run_sender("--probe", env=env)
         self.assert_status(result, "submitted", 0)
         self.assertEqual("RUN_STATE_RUNNING", json.loads(result.stdout)["runState"])
         self.assertEqual(1, len(reqs_ok))
@@ -435,14 +453,59 @@ class AgySenderTests(unittest.TestCase):
         self.assertEqual(addr_ok, calls[0]["address"])
         self.assertEqual(["send-message", "--", CONVERSATION, TEXT], calls[0]["argv"])
 
-        # Server returning 501 Not Implemented fails open to normal send
+        # Server returning 501 Not Implemented fails open to normal send under --probe
         self.capture.unlink(missing_ok=True)
         addr_old, _ = self.start_http_fixture(lambda _req: (501, {"code": "unimplemented"}, 0))
         env["TARGET_AGY_LS_ADDRESS"] = addr_old
-        result_old = self.run_sender(env=env)
+        result_old = self.run_sender("--probe", env=env)
         self.assert_status(result_old, "submitted", 0)
         self.assertNotIn("runState", json.loads(result_old.stdout))
         self.assertEqual(1, len(self.calls()))
+
+    def test_require_idle_allows_idle_and_refuses_busy_or_unreachable(self):
+        # Idle -> submits and includes runState
+        addr_idle, reqs_idle = self.start_http_fixture(lambda _req: (
+            200,
+            {"id": CONVERSATION, "state": {"runState": "RUN_STATE_IDLE"}},
+            0,
+        ))
+        env = self.env.copy()
+        env["TARGET_AGY_LS_ADDRESS"] = addr_idle
+        env["MESSAGE"] = TEXT
+        res_idle = self.run_sender("--require-idle", env=env)
+        self.assert_status(res_idle, "submitted", 0)
+        self.assertEqual("RUN_STATE_IDLE", json.loads(res_idle.stdout)["runState"])
+        self.assertEqual(1, len(reqs_idle))
+        self.assertEqual(1, len(self.calls()))
+
+        # Running / cancelling -> exit 1 status="busy", never launches agy
+        for busy_state in ("RUN_STATE_RUNNING", "RUN_STATE_CANCELLING"):
+            with self.subTest(state=busy_state):
+                self.capture.unlink(missing_ok=True)
+                addr_busy, _ = self.start_http_fixture(lambda _req, st=busy_state: (
+                    200,
+                    {"id": CONVERSATION, "state": {"runState": st}},
+                    0,
+                ))
+                env["TARGET_AGY_LS_ADDRESS"] = addr_busy
+                res_busy = self.run_sender("--require-idle", env=env)
+                self.assert_status(res_busy, "busy", 1)
+                data = json.loads(res_busy.stderr)
+                self.assertEqual("busy", data["reason"])
+                self.assertEqual(busy_state, data["runState"])
+                self.assertEqual([], self.calls())
+
+        # Unreachable -> exit 1 status="unreachable", never launches agy
+        self.capture.unlink(missing_ok=True)
+        addr_err, _ = self.start_http_fixture(lambda _req: (500, {"error": TOKEN}, 0))
+        env["TARGET_AGY_LS_ADDRESS"] = addr_err
+        res_err = self.run_sender("--require-idle", env=env)
+        self.assert_status(res_err, "unreachable", 1)
+        self.assertEqual([], self.calls())
+
+        # --check cannot combine with --require-idle or --probe
+        self.assert_not_launched(self.run_sender("--check", "--require-idle", env=env))
+        self.assert_not_launched(self.run_sender("--check", "--probe", env=env))
 
 
 if __name__ == "__main__":

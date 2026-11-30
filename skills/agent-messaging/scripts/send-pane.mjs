@@ -1,21 +1,42 @@
-import { spawn } from "node:child_process";
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import crypto from "node:crypto";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  armAgentCallback,
+  extractLastAssistantText,
+  instanceKeyFromSocket,
   listRegisteredPanes,
   resolvePaneTarget,
   sanitizePaneRecord,
 } from "./pane-registry.mjs";
 
 const LARGE_MESSAGE_BYTES = 2048;
-const SCRIPT_CLAUDE = fileURLToPath(new URL("./send-claude.mjs", import.meta.url));
-const SCRIPT_AGY = fileURLToPath(new URL("./send-agy.mjs", import.meta.url));
-const SCRIPT_WEZTERM = fileURLToPath(new URL("./send-wezterm.mjs", import.meta.url));
+const DEFAULT_SPILL_BYTES = 2048;
+const SUMMARY_MAX_LINES = 5;
+const SUMMARY_MAX_CHARS = 400;
 
 const usage = [
-  "Usage: node send-pane.mjs (--pane <id> | --name <session> | --session <id>) [--socket <sock>] [--check] [--fallback-terminal] [--allow-busy] [--inline-large] [UTF8_FILE|-]",
-  "       node send-pane.mjs (--list | --peers) [--socket <sock>]",
-  "Routes via native IPC first (Claude Code inbox / Antigravity agentapi).",
+  "Usage: node send-pane.mjs (--pane <id> | --name <session> | --session <id>) [--socket <sock>]",
+  "         [--check] [--fallback-terminal] [--allow-busy] [--require-idle] [--inline-large]",
+  "         [--from-transcript [--transcript-path <path>]]",
+  "         [--file-pointer <path> [--summary <text>]]",
+  "         [--auto-file-pointer [--spill-bytes <N>] [--spill-dir <dir>]]",
+  "         [--arm-reply-to <pane_id> [--reply-socket <sock>] [--result-file <path>]]",
+  "         [--quiet|-q] [UTF8_FILE|-]",
+  "       node send-pane.mjs (--list | --peers) [--socket <sock>] [--quiet|-q]",
+  "Routes in-process via native IPC first (Claude Code inbox / Antigravity agentapi).",
   "Falls back to guarded WezTerm terminal input ONLY when --fallback-terminal is set and native delivery failed before submission (never after unconfirmed).",
 ].join("\n");
 
@@ -28,9 +49,31 @@ function parseArgs(argv) {
   let checkOnly = false;
   let fallbackTerminal = false;
   let allowBusy = false;
+  let requireIdle = false;
   let inlineLarge = false;
+  let fromTranscript = false;
+  let transcriptPath = null;
+  let filePointer = null;
+  let summary = null;
+  let autoFilePointer = false;
+  let spillBytes = DEFAULT_SPILL_BYTES;
+  let spillDir = null;
+  let armReplyTo = null;
+  let replySocket = null;
+  let resultFile = null;
+  let quiet = false;
   let help = false;
   const positional = [];
+
+  const readOptValue = (arg, idx, flagName) => {
+    if (arg.startsWith(`${flagName}=`)) {
+      return { value: arg.slice(flagName.length + 1), nextIdx: idx };
+    }
+    if (idx + 1 >= argv.length) {
+      return { error: `Missing value for ${flagName}` };
+    }
+    return { value: argv[idx + 1], nextIdx: idx + 1 };
+  };
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -48,28 +91,81 @@ function parseArgs(argv) {
       fallbackTerminal = true;
     } else if (arg === "--allow-busy") {
       allowBusy = true;
+    } else if (arg === "--require-idle") {
+      requireIdle = true;
     } else if (arg === "--inline-large") {
       inlineLarge = true;
-    } else if (arg === "--pane") {
-      if (i + 1 >= argv.length) return { error: "Missing value for --pane" };
-      pane = argv[++i];
-    } else if (arg.startsWith("--pane=")) {
-      pane = arg.slice("--pane=".length);
-    } else if (arg === "--name") {
-      if (i + 1 >= argv.length) return { error: "Missing value for --name" };
-      name = argv[++i];
-    } else if (arg.startsWith("--name=")) {
-      name = arg.slice("--name=".length);
-    } else if (arg === "--session") {
-      if (i + 1 >= argv.length) return { error: "Missing value for --session" };
-      sessionId = argv[++i];
-    } else if (arg.startsWith("--session=")) {
-      sessionId = arg.slice("--session=".length);
-    } else if (arg === "--socket") {
-      if (i + 1 >= argv.length) return { error: "Missing value for --socket" };
-      socket = argv[++i];
-    } else if (arg.startsWith("--socket=")) {
-      socket = arg.slice("--socket=".length);
+    } else if (arg === "--from-transcript") {
+      fromTranscript = true;
+    } else if (arg === "--auto-file-pointer") {
+      autoFilePointer = true;
+    } else if (arg === "--quiet" || arg === "-q") {
+      quiet = true;
+    } else if (arg === "--pane" || arg.startsWith("--pane=")) {
+      const r = readOptValue(arg, i, "--pane");
+      if (r.error) return { error: r.error };
+      pane = r.value;
+      i = r.nextIdx;
+    } else if (arg === "--name" || arg.startsWith("--name=")) {
+      const r = readOptValue(arg, i, "--name");
+      if (r.error) return { error: r.error };
+      name = r.value;
+      i = r.nextIdx;
+    } else if (arg === "--session" || arg.startsWith("--session=")) {
+      const r = readOptValue(arg, i, "--session");
+      if (r.error) return { error: r.error };
+      sessionId = r.value;
+      i = r.nextIdx;
+    } else if (arg === "--socket" || arg.startsWith("--socket=")) {
+      const r = readOptValue(arg, i, "--socket");
+      if (r.error) return { error: r.error };
+      socket = r.value;
+      i = r.nextIdx;
+    } else if (arg === "--transcript-path" || arg.startsWith("--transcript-path=")) {
+      const r = readOptValue(arg, i, "--transcript-path");
+      if (r.error) return { error: r.error };
+      transcriptPath = r.value;
+      fromTranscript = true;
+      i = r.nextIdx;
+    } else if (arg === "--file-pointer" || arg.startsWith("--file-pointer=")) {
+      const r = readOptValue(arg, i, "--file-pointer");
+      if (r.error) return { error: r.error };
+      filePointer = r.value;
+      i = r.nextIdx;
+    } else if (arg === "--summary" || arg.startsWith("--summary=")) {
+      const r = readOptValue(arg, i, "--summary");
+      if (r.error) return { error: r.error };
+      summary = r.value;
+      i = r.nextIdx;
+    } else if (arg === "--spill-bytes" || arg.startsWith("--spill-bytes=")) {
+      const r = readOptValue(arg, i, "--spill-bytes");
+      if (r.error) return { error: r.error };
+      const parsed = Number(r.value);
+      if (!Number.isInteger(parsed) || parsed <= 0) {
+        return { error: "--spill-bytes must be a positive integer" };
+      }
+      spillBytes = parsed;
+      i = r.nextIdx;
+    } else if (arg === "--spill-dir" || arg.startsWith("--spill-dir=")) {
+      const r = readOptValue(arg, i, "--spill-dir");
+      if (r.error) return { error: r.error };
+      spillDir = r.value;
+      i = r.nextIdx;
+    } else if (arg === "--arm-reply-to" || arg.startsWith("--arm-reply-to=")) {
+      const r = readOptValue(arg, i, "--arm-reply-to");
+      if (r.error) return { error: r.error };
+      armReplyTo = r.value;
+      i = r.nextIdx;
+    } else if (arg === "--reply-socket" || arg.startsWith("--reply-socket=")) {
+      const r = readOptValue(arg, i, "--reply-socket");
+      if (r.error) return { error: r.error };
+      replySocket = r.value;
+      i = r.nextIdx;
+    } else if (arg === "--result-file" || arg.startsWith("--result-file=")) {
+      const r = readOptValue(arg, i, "--result-file");
+      if (r.error) return { error: r.error };
+      resultFile = r.value;
+      i = r.nextIdx;
     } else if (arg.startsWith("-") && arg !== "-") {
       return { error: `Unknown option: ${arg}` };
     } else {
@@ -87,12 +183,24 @@ function parseArgs(argv) {
     checkOnly,
     fallbackTerminal,
     allowBusy,
+    requireIdle,
     inlineLarge,
+    fromTranscript,
+    transcriptPath,
+    filePointer,
+    summary,
+    autoFilePointer,
+    spillBytes,
+    spillDir,
+    armReplyTo,
+    replySocket,
+    resultFile,
+    quiet,
     positional,
   };
 }
 
-function readMessageBytes(source, env) {
+function readMessageText(source, env) {
   let content = env.MESSAGE;
   if (source !== undefined) {
     let bytes;
@@ -108,9 +216,73 @@ function readMessageBytes(source, env) {
     }
   }
   if (content === undefined) {
-    return { error: "Supply a UTF-8 file, - for stdin, or MESSAGE" };
+    return { error: "Supply a UTF-8 file, - for stdin, --from-transcript, --file-pointer, or MESSAGE" };
   }
-  return { content, bytes: Buffer.from(content, "utf8") };
+  return { content };
+}
+
+function buildCompactSummary(text) {
+  const lines = String(text || "")
+    .split(/\r?\n/)
+    .map(line => line.trim())
+    .filter(line => line.length > 0)
+    .slice(0, SUMMARY_MAX_LINES);
+  let joined = lines.join("\n");
+  if (joined.length > SUMMARY_MAX_CHARS) {
+    joined = joined.slice(0, SUMMARY_MAX_CHARS - 3).trimEnd() + "...";
+  }
+  return joined;
+}
+
+function writeSpillFileAtomic(dir, content, platform = process.platform) {
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (platform !== "win32") {
+    try {
+      chmodSync(dir, 0o700);
+    } catch {
+      // Best-effort mode hardening.
+    }
+  }
+  const filename = `msg-${Date.now()}-${crypto.randomBytes(4).toString("hex")}.md`;
+  const targetPath = path.resolve(dir, filename);
+  const tmpPath = path.resolve(dir, `.tmp.${process.pid}.${crypto.randomBytes(6).toString("hex")}`);
+  try {
+    writeFileSync(tmpPath, content, { encoding: "utf8", mode: 0o600, flag: "wx" });
+    if (platform !== "win32") {
+      try {
+        chmodSync(tmpPath, 0o600);
+      } catch {
+        // Best-effort mode hardening.
+      }
+    }
+    renameSync(tmpPath, targetPath);
+    return targetPath;
+  } catch (error) {
+    try {
+      unlinkSync(tmpPath);
+    } catch {
+      // Ignore cleanup failure.
+    }
+    throw error;
+  }
+}
+
+function buildFilePointerMessage(filePath, summary) {
+  const absPath = path.resolve(filePath);
+  let st;
+  try {
+    st = statSync(absPath);
+  } catch {
+    return { error: `File pointer target does not exist: ${absPath}` };
+  }
+  if (!st.isFile()) {
+    return { error: `File pointer target is not a regular file: ${absPath}` };
+  }
+  const cleanSummary = typeof summary === "string" && summary.trim() ? summary.trim() : null;
+  const content = cleanSummary
+    ? `[File pointer (${st.size} bytes): ${absPath}]\nSummary: ${cleanSummary}`
+    : `[File pointer (${st.size} bytes): ${absPath}]\nRead this file directly.`;
+  return { content, absPath, size: st.size };
 }
 
 function scrubSecrets(text, secrets) {
@@ -124,92 +296,29 @@ function scrubSecrets(text, secrets) {
   return clean;
 }
 
-function parseJsonSafe(text) {
-  if (typeof text !== "string" || !text.trim()) return null;
-  try {
-    const parsed = JSON.parse(text);
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
-  } catch {
-    return null;
-  }
-}
-
 function advisoryFor(route, byteLength, inlineLarge) {
   if (inlineLarge || byteLength <= LARGE_MESSAGE_BYTES) return null;
   if (route !== "agy" && route !== "wezterm") return null;
-  return "Message exceeds 2048 bytes; consider writing a file and sending a short file-pointer message (pass --inline-large to silence)";
+  return "Message exceeds 2048 bytes; consider writing a file and sending a short file-pointer message (or pass --auto-file-pointer / --inline-large)";
 }
 
-function runChildScript(scriptPath, args, { env, stdin, timeoutMs = 15000, signalController }) {
-  return new Promise(resolve => {
-    let child;
-    try {
-      child = spawn(process.execPath, [scriptPath, ...args], {
-        env,
-        stdio: ["pipe", "pipe", "pipe"],
-        windowsHide: true,
-        shell: false,
-      });
-    } catch (error) {
-      resolve({ launched: false, code: null, stdout: "", stderr: "", timedOut: false, interrupted: false, error });
-      return;
-    }
-
-    let launched = false;
-    let settled = false;
-    let timedOut = false;
-    let interrupted = false;
-    let stdout = "";
-    let stderr = "";
-
-    const finish = result => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      if (signalController) signalController.activeChild = null;
-      resolve(result);
-    };
-
-    const stopChild = reason => {
-      if (settled) return;
-      if (reason === "timeout") timedOut = true;
-      else interrupted = true;
-      try {
-        child.kill(reason === "timeout" ? "SIGKILL" : "SIGTERM");
-      } catch {
-        // Ignore already-exited child.
-      }
-    };
-
-    if (signalController) {
-      signalController.activeChild = { stop: () => stopChild("signal") };
-      if (signalController.aborted) stopChild("signal");
-    }
-
-    const timer = setTimeout(() => stopChild("timeout"), timeoutMs);
-
-    child.stdout.setEncoding("utf8");
-    child.stdout.on("data", chunk => {
-      if (stdout.length < 65536) stdout += chunk.slice(0, 65536 - stdout.length);
-    });
-    child.stderr.setEncoding("utf8");
-    child.stderr.on("data", chunk => {
-      if (stderr.length < 65536) stderr += chunk.slice(0, 65536 - stderr.length);
-    });
-    child.stdin.on("error", () => {});
-
-    child.once("spawn", () => {
-      launched = true;
-      if (stdin !== undefined) child.stdin.end(stdin);
-      else child.stdin.end();
-    });
-    child.once("error", error => {
-      finish({ launched, code: null, stdout, stderr, timedOut, interrupted, error });
-    });
-    child.once("close", code => {
-      finish({ launched, code, stdout, stderr, timedOut, interrupted, error: null });
-    });
-  });
+function formatQuietOutput(opts, payload) {
+  if (opts.listMode && Array.isArray(payload)) {
+    if (payload.length === 0) return "none";
+    return payload
+      .map(
+        p =>
+          `pane=${p.pane_id ?? "-"} harness=${p.harness} name=${p.session_name ?? "-"} native=${p.native_ready ? "yes" : "no"}`,
+      )
+      .join("\n");
+  }
+  if (opts.checkOnly) {
+    return `ok route=${payload.route ?? "-"} status=${payload.status ?? "-"} pane=${payload.pane_id ?? "-"}`;
+  }
+  const parts = [`ok route=${payload.route ?? "-"} pane=${payload.pane_id ?? "-"}`];
+  if (payload.spilled_to) parts.push(`spilled=${payload.spilled_to}`);
+  if (payload.callback_armed) parts.push("callback=armed");
+  return parts.join(" ");
 }
 
 async function delegateWezterm({
@@ -218,40 +327,37 @@ async function delegateWezterm({
   expectHarness,
   checkOnly,
   allowBusy,
-  messageBytes,
+  messageText,
+  messageByteLength,
   inlineLarge,
   fallbackFrom,
   record,
   secrets,
   signalController,
 }) {
-  const args = ["--pane", String(paneId), "--socket", socket];
-  if (expectHarness) args.push("--expect", expectHarness);
-  if (checkOnly) args.push("--check");
-  if (allowBusy) args.push("--allow-busy");
-  if (!checkOnly) args.push("-");
-
-  const childEnv = { ...process.env };
-  delete childEnv.MESSAGE;
-
-  const res = await runChildScript(SCRIPT_WEZTERM, args, {
-    env: childEnv,
-    stdin: checkOnly ? undefined : messageBytes,
-    timeoutMs: 25000,
-    signalController,
-  });
-
-  const parsed = parseJsonSafe(res.code === 0 ? res.stdout : res.stderr) ||
-    parseJsonSafe(res.stdout) ||
-    parseJsonSafe(res.stderr);
-  const exitCode = res.code === 0 || res.code === 1 || res.code === 2
-    ? res.code
-    : res.launched ? 2 : 1;
-  const fallbackStatus = exitCode === 0 ? (checkOnly ? "ready" : "submitted")
-    : exitCode === 2 ? "unconfirmed" : "not_sent";
+  const { checkWeztermPane, sendWeztermText } = await import("./send-wezterm.mjs");
+  const res = checkOnly
+    ? await checkWeztermPane({
+        paneId,
+        socket,
+        expectHarness,
+        env: process.env,
+        platform: process.platform,
+        signalController,
+      })
+    : await sendWeztermText({
+        paneId,
+        socket,
+        content: messageText,
+        expectHarness,
+        allowBusy,
+        env: process.env,
+        platform: process.platform,
+        signalController,
+      });
 
   const payload = {
-    ...(parsed || { status: fallbackStatus }),
+    ...(res.payload || { status: res.exitCode === 0 ? (checkOnly ? "ready" : "submitted") : res.exitCode === 2 ? "unconfirmed" : "not_sent" }),
     route: "wezterm",
     ...(fallbackFrom ? { fallback_from: fallbackFrom } : {}),
     ...(record?.session_id ? { session_id: record.session_id } : {}),
@@ -260,22 +366,21 @@ async function delegateWezterm({
   if (typeof payload.message === "string") {
     payload.message = scrubSecrets(payload.message, secrets);
   }
-  const advisory = !checkOnly && exitCode === 0
-    ? advisoryFor("wezterm", messageBytes.length, inlineLarge)
-    : null;
+  const advisory =
+    !checkOnly && res.exitCode === 0 ? advisoryFor("wezterm", messageByteLength, inlineLarge) : null;
   if (advisory) payload.advisory = advisory;
 
-  return { exitCode, payload };
+  return { exitCode: res.exitCode, payload };
 }
 
 async function runCli() {
   const opts = parseArgs(process.argv.slice(2));
   if (opts.help) {
     console.log(usage);
-    return { exitCode: 0, payload: null };
+    return { exitCode: 0, payload: null, opts };
   }
   if (opts.error) {
-    return { exitCode: 1, payload: { status: "not_sent", message: opts.error } };
+    return { exitCode: 1, payload: { status: "not_sent", message: opts.error }, opts };
   }
 
   if (opts.listMode) {
@@ -286,16 +391,21 @@ async function runCli() {
       opts.checkOnly ||
       opts.fallbackTerminal ||
       opts.allowBusy ||
+      opts.requireIdle ||
       opts.inlineLarge ||
+      opts.fromTranscript ||
+      opts.filePointer !== null ||
+      opts.autoFilePointer ||
+      opts.armReplyTo !== null ||
       opts.positional.length > 0
     ) {
-      return { exitCode: 1, payload: { status: "not_sent", message: usage } };
+      return { exitCode: 1, payload: { status: "not_sent", message: usage }, opts };
     }
     const panes = listRegisteredPanes({
       ...(opts.socket ? { socket: opts.socket } : {}),
       includeDead: false,
     }).map(rec => sanitizePaneRecord(rec));
-    return { exitCode: 0, payload: panes };
+    return { exitCode: 0, payload: panes, opts };
   }
 
   const selectorCount = [opts.pane, opts.name, opts.sessionId].filter(v => v !== null).length;
@@ -306,28 +416,80 @@ async function runCli() {
         status: "not_sent",
         message: "Specify exactly one of --pane, --name, or --session (or use --list)",
       },
+      opts,
     };
   }
   if (opts.pane !== null && !/^\d+$/.test(opts.pane)) {
-    return { exitCode: 1, payload: { status: "not_sent", message: "Require numeric --pane <id>" } };
+    return { exitCode: 1, payload: { status: "not_sent", message: "Require numeric --pane <id>" }, opts };
   }
-  if (opts.positional.length > 1 || (opts.checkOnly && opts.positional.length > 0)) {
-    return { exitCode: 1, payload: { status: "not_sent", message: usage } };
+  if (opts.armReplyTo !== null && !/^\d+$/.test(opts.armReplyTo)) {
+    return {
+      exitCode: 1,
+      payload: { status: "not_sent", message: "Require numeric --arm-reply-to <pane_id>" },
+      opts,
+    };
+  }
+  if (opts.checkOnly && (opts.positional.length > 0 || opts.fromTranscript || opts.filePointer !== null || opts.armReplyTo !== null)) {
+    return { exitCode: 1, payload: { status: "not_sent", message: usage }, opts };
+  }
+  if (opts.positional.length > 1) {
+    return { exitCode: 1, payload: { status: "not_sent", message: usage }, opts };
+  }
+  const sourceModes = [
+    opts.positional.length > 0,
+    opts.fromTranscript,
+    opts.filePointer !== null,
+  ].filter(Boolean).length;
+  if (sourceModes > 1) {
+    return {
+      exitCode: 1,
+      payload: {
+        status: "not_sent",
+        message: "Specify at most one message source: positional file/-, --from-transcript, or --file-pointer",
+      },
+      opts,
+    };
   }
 
-  let messageBytes = null;
+  let messageText = null;
   if (!opts.checkOnly) {
-    const msg = readMessageBytes(opts.positional[0], process.env);
-    if (msg.error) {
-      return { exitCode: 1, payload: { status: "not_sent", message: msg.error } };
+    if (opts.fromTranscript) {
+      const extracted = extractLastAssistantText({
+        transcriptPath: opts.transcriptPath,
+        env: process.env,
+        platform: process.platform,
+        homeDir: os.homedir(),
+      });
+      if (!extracted) {
+        return {
+          exitCode: 1,
+          payload: {
+            status: "not_sent",
+            message: "Cannot extract latest assistant text from transcript",
+          },
+          opts,
+        };
+      }
+      messageText = extracted;
+    } else if (opts.filePointer !== null) {
+      const ptr = buildFilePointerMessage(opts.filePointer, opts.summary);
+      if (ptr.error) {
+        return { exitCode: 1, payload: { status: "not_sent", message: ptr.error }, opts };
+      }
+      messageText = ptr.content;
+    } else {
+      const msg = readMessageText(opts.positional[0], process.env);
+      if (msg.error) {
+        return { exitCode: 1, payload: { status: "not_sent", message: msg.error }, opts };
+      }
+      messageText = msg.content;
     }
-    messageBytes = msg.bytes;
   }
 
   const signalController = { aborted: false, activeChild: null };
   const onSignal = () => {
     signalController.aborted = true;
-    signalController.activeChild?.stop();
+    signalController.activeChild?.stop?.();
   };
   process.on("SIGINT", onSignal);
   process.on("SIGTERM", onSignal);
@@ -339,6 +501,114 @@ async function runCli() {
     process.env.TARGET_AGY_CSRF_TOKEN,
   ].filter(Boolean);
 
+  let armedCallbackPath = null;
+  let spilledTo = null;
+  let originalBytes = null;
+
+  const prepareDelivery = ({ record, targetSocket }) => {
+    if (opts.checkOnly) return { ok: true };
+
+    const rawBytes = Buffer.byteLength(messageText, "utf8");
+    if (opts.autoFilePointer && rawBytes > opts.spillBytes) {
+      const dir = opts.spillDir
+        ? path.resolve(opts.spillDir)
+        : path.join(os.homedir(), "tmp", "handoff", "auto");
+      try {
+        spilledTo = writeSpillFileAtomic(dir, messageText, process.platform);
+      } catch {
+        return {
+          ok: false,
+          result: {
+            exitCode: 1,
+            payload: {
+              status: "not_sent",
+              message: `Failed to write auto-file-pointer spill file in ${dir}`,
+            },
+            opts,
+          },
+        };
+      }
+      originalBytes = rawBytes;
+      const summaryText = buildCompactSummary(messageText);
+      messageText = `[Full message (${rawBytes} bytes) saved to: ${spilledTo}]\nSummary:\n${summaryText}`;
+    }
+
+    if (opts.armReplyTo !== null) {
+      const replySock =
+        opts.replySocket ||
+        process.env.WEZTERM_UNIX_SOCKET ||
+        resolvedSelfSocket ||
+        targetSocket ||
+        "";
+      const label = record?.session_name
+        ? `${record.session_name}${record.pane_id ? ` (pane ${record.pane_id})` : ""}`
+        : record?.pane_id
+          ? `pane ${record.pane_id}`
+          : opts.pane
+            ? `pane ${opts.pane}`
+            : "peer";
+      try {
+        const armed = armAgentCallback({
+          ...(record?.session_id
+            ? { sessionId: record.session_id }
+            : {
+                instanceKey: targetSocket ? instanceKeyFromSocket(targetSocket, process.platform) : null,
+                paneId: opts.pane,
+              }),
+          target: {
+            pane: String(opts.armReplyTo),
+            socket: replySock,
+            session: "",
+            name: "",
+          },
+          senderLabel: label,
+          resultFile: opts.resultFile ? path.resolve(opts.resultFile) : "",
+          fallbackTerminal: opts.fallbackTerminal,
+          env: process.env,
+          platform: process.platform,
+          homeDir: os.homedir(),
+        });
+        armedCallbackPath = armed.path;
+      } catch (err) {
+        return {
+          ok: false,
+          result: {
+            exitCode: 1,
+            payload: {
+              status: "not_sent",
+              message: `Failed to arm one-shot callback: ${err?.message || "unknown error"}`,
+            },
+            opts,
+          },
+        };
+      }
+    }
+    return { ok: true };
+  };
+
+  const finalizeResult = res => {
+    if (armedCallbackPath && res.exitCode === 1) {
+      try {
+        unlinkSync(armedCallbackPath);
+      } catch {
+        // Best-effort cleanup of unused callback on pre-send failure.
+      }
+      armedCallbackPath = null;
+    }
+    if (res.payload && res.exitCode === 0) {
+      if (spilledTo) {
+        res.payload.spilled_to = spilledTo;
+        res.payload.original_bytes = originalBytes;
+      }
+      if (armedCallbackPath) {
+        res.payload.callback_armed = true;
+      }
+    }
+    return { ...res, opts };
+  };
+
+  let resolvedSelfSocket = null;
+
   try {
     const resolved = resolvePaneTarget({
       pane: opts.pane,
@@ -346,37 +616,43 @@ async function runCli() {
       sessionId: opts.sessionId,
       socket: opts.socket,
     });
+    resolvedSelfSocket = resolved.self?.wezterm_socket || null;
 
     if (!resolved.ok) {
       if (resolved.reason === "not_found" && opts.pane !== null && opts.fallbackTerminal) {
         const fallbackSocket =
           opts.socket || process.env.WEZTERM_UNIX_SOCKET || resolved.self?.wezterm_socket;
         if (!fallbackSocket) {
-          return {
+          return finalizeResult({
             exitCode: 1,
             payload: {
               status: "not_sent",
               reason: "not_found",
               message: "Pane not found in registry and no explicit WezTerm socket available for fallback",
             },
-          };
+          });
         }
-        return await delegateWezterm({
-          paneId: opts.pane,
-          socket: fallbackSocket,
-          expectHarness: null,
-          checkOnly: opts.checkOnly,
-          allowBusy: opts.allowBusy,
-          messageBytes,
-          inlineLarge: opts.inlineLarge,
-          fallbackFrom: null,
-          record: null,
-          secrets,
-          signalController,
-        });
+        const prep = prepareDelivery({ record: null, targetSocket: fallbackSocket });
+        if (!prep.ok) return prep.result;
+        return finalizeResult(
+          await delegateWezterm({
+            paneId: opts.pane,
+            socket: fallbackSocket,
+            expectHarness: null,
+            checkOnly: opts.checkOnly,
+            allowBusy: opts.allowBusy,
+            messageText,
+            messageByteLength: opts.checkOnly ? 0 : Buffer.byteLength(messageText, "utf8"),
+            inlineLarge: opts.inlineLarge,
+            fallbackFrom: null,
+            record: null,
+            secrets,
+            signalController,
+          }),
+        );
       }
 
-      return {
+      return finalizeResult({
         exitCode: 1,
         payload: {
           status: "not_sent",
@@ -384,7 +660,7 @@ async function runCli() {
           ...(resolved.matches ? { matches: resolved.matches } : {}),
           message: resolved.message,
         },
-      };
+      });
     }
 
     const { record } = resolved;
@@ -393,7 +669,11 @@ async function runCli() {
     if (record.native?.messaging_token) secrets.push(record.native.messaging_token);
     if (record.native?.csrf_token) secrets.push(record.native.csrf_token);
 
-    // Route 1: Claude Code native inbox
+    const prep = prepareDelivery({ record, targetSocket });
+    if (!prep.ok) return prep.result;
+    const deliveryByteLength = opts.checkOnly ? 0 : Buffer.byteLength(messageText, "utf8");
+
+    // Route 1: Claude Code native inbox (in-process)
     if (record.harness === "claude") {
       const ccSocket = record.native?.messaging_socket;
       const ccToken = record.native?.messaging_token;
@@ -404,7 +684,7 @@ async function runCli() {
           hasCreds &&
           (process.platform === "win32" || ccSocket.startsWith("\0") || existsSync(ccSocket));
         if (socketReady) {
-          return {
+          return finalizeResult({
             exitCode: 0,
             payload: {
               status: "ready",
@@ -415,24 +695,27 @@ async function runCli() {
               session_name: record.session_name,
               native_ready: true,
             },
-          };
-        }
-        if (canTerminalFallback) {
-          return await delegateWezterm({
-            paneId: record.pane_id,
-            socket: targetSocket,
-            expectHarness: "claude",
-            checkOnly: true,
-            allowBusy: opts.allowBusy,
-            messageBytes: null,
-            inlineLarge: opts.inlineLarge,
-            fallbackFrom: "claude",
-            record,
-            secrets,
-            signalController,
           });
         }
-        return {
+        if (canTerminalFallback) {
+          return finalizeResult(
+            await delegateWezterm({
+              paneId: record.pane_id,
+              socket: targetSocket,
+              expectHarness: "claude",
+              checkOnly: true,
+              allowBusy: opts.allowBusy,
+              messageText: null,
+              messageByteLength: 0,
+              inlineLarge: opts.inlineLarge,
+              fallbackFrom: "claude",
+              record,
+              secrets,
+              signalController,
+            }),
+          );
+        }
+        return finalizeResult({
           exitCode: 1,
           payload: {
             status: "not_sent",
@@ -445,24 +728,23 @@ async function runCli() {
             native_ready: false,
             message: "Target Claude Code native inbox is unavailable",
           },
-        };
+        });
       }
 
       if (hasCreds) {
-        const childEnv = { ...process.env, TARGET_CC_SOCKET: ccSocket };
-        if (ccToken) childEnv.TARGET_CC_TOKEN = ccToken;
-        else delete childEnv.TARGET_CC_TOKEN;
-        delete childEnv.MESSAGE;
-
-        const res = await runChildScript(SCRIPT_CLAUDE, ["-"], {
-          env: childEnv,
-          stdin: messageBytes,
-          timeoutMs: 12000,
+        const { sendClaudeInbox } = await import("./send-claude.mjs");
+        const res = await sendClaudeInbox({
+          socket: ccSocket,
+          token: ccToken || null,
+          content: messageText,
+          ownSocket: process.env.CLAUDE_CODE_MESSAGING_SOCKET || null,
+          platform: process.platform,
+          timeoutMs: 5000,
           signalController,
         });
 
-        if (res.code === 0 && !res.timedOut && !res.interrupted) {
-          return {
+        if (res.ok) {
+          return finalizeResult({
             exitCode: 0,
             payload: {
               status: "submitted",
@@ -473,11 +755,11 @@ async function runCli() {
               session_name: record.session_name,
               message: "Submitted via native Claude Code inbox; receiver acceptance is not acknowledged",
             },
-          };
+          });
         }
 
-        if (res.timedOut || res.interrupted || res.code === 2) {
-          return {
+        if (res.status === "unconfirmed" || res.timedOut || res.interrupted) {
+          return finalizeResult({
             exitCode: 2,
             payload: {
               status: "unconfirmed",
@@ -488,26 +770,29 @@ async function runCli() {
               session_name: record.session_name,
               message: "Native Claude Code inbox submission was interrupted or timed out; inspect the receiver before resending",
             },
-          };
-        }
-
-        if (canTerminalFallback) {
-          return await delegateWezterm({
-            paneId: record.pane_id,
-            socket: targetSocket,
-            expectHarness: "claude",
-            checkOnly: false,
-            allowBusy: opts.allowBusy,
-            messageBytes,
-            inlineLarge: opts.inlineLarge,
-            fallbackFrom: "claude",
-            record,
-            secrets,
-            signalController,
           });
         }
 
-        return {
+        if (canTerminalFallback) {
+          return finalizeResult(
+            await delegateWezterm({
+              paneId: record.pane_id,
+              socket: targetSocket,
+              expectHarness: "claude",
+              checkOnly: false,
+              allowBusy: opts.allowBusy,
+              messageText,
+              messageByteLength: deliveryByteLength,
+              inlineLarge: opts.inlineLarge,
+              fallbackFrom: "claude",
+              record,
+              secrets,
+              signalController,
+            }),
+          );
+        }
+
+        return finalizeResult({
           exitCode: 1,
           payload: {
             status: "not_sent",
@@ -518,26 +803,29 @@ async function runCli() {
             session_name: record.session_name,
             message: "Native Claude Code inbox submission failed; check the live receiver or pass --fallback-terminal",
           },
-        };
-      }
-
-      if (canTerminalFallback) {
-        return await delegateWezterm({
-          paneId: record.pane_id,
-          socket: targetSocket,
-          expectHarness: "claude",
-          checkOnly: false,
-          allowBusy: opts.allowBusy,
-          messageBytes,
-          inlineLarge: opts.inlineLarge,
-          fallbackFrom: "claude",
-          record,
-          secrets,
-          signalController,
         });
       }
 
-      return {
+      if (canTerminalFallback) {
+        return finalizeResult(
+          await delegateWezterm({
+            paneId: record.pane_id,
+            socket: targetSocket,
+            expectHarness: "claude",
+            checkOnly: false,
+            allowBusy: opts.allowBusy,
+            messageText,
+            messageByteLength: deliveryByteLength,
+            inlineLarge: opts.inlineLarge,
+            fallbackFrom: "claude",
+            record,
+            secrets,
+            signalController,
+          }),
+        );
+      }
+
+      return finalizeResult({
         exitCode: 1,
         payload: {
           status: "not_sent",
@@ -549,10 +837,10 @@ async function runCli() {
           session_name: record.session_name,
           message: "Target Claude Code pane lacks native inbox credentials; pass --fallback-terminal to use WezTerm fallback",
         },
-      };
+      });
     }
 
-    // Route 2: Antigravity (agy) native agentapi / GetConversation
+    // Route 2: Antigravity (agy) native agentapi / GetConversation (in-process)
     if (record.harness === "agy") {
       const lsAddress = record.native?.ls_address;
       const csrfToken = record.native?.csrf_token;
@@ -560,26 +848,31 @@ async function runCli() {
       const hasCreds = Boolean(lsAddress && csrfToken && conversationId);
 
       if (hasCreds) {
-        const childEnv = {
-          ...process.env,
-          TARGET_AGY_LS_ADDRESS: lsAddress,
-          TARGET_AGY_CSRF_TOKEN: csrfToken,
-          TARGET_AGY_CONVERSATION_ID: conversationId,
-        };
-        delete childEnv.MESSAGE;
-
+        const { parseAgyProbeTimeout, probeAgyConversation, sendAgyMessage } = await import("./send-agy.mjs");
         if (opts.checkOnly) {
-          const res = await runChildScript(SCRIPT_AGY, ["--check"], {
-            env: childEnv,
-            timeoutMs: 10000,
-            signalController,
+          const probeController = new AbortController();
+          const abortProbe = () => probeController.abort();
+          signalController.activeChild = { kill: abortProbe, stop: abortProbe };
+          const probe = await probeAgyConversation({
+            lsAddress,
+            csrfToken,
+            conversationId,
+            timeoutMs: parseAgyProbeTimeout(3000, process.env),
+            abortSignal: probeController.signal,
+            extraSecrets: secrets,
+            env: process.env,
           });
-          const parsed = parseJsonSafe(res.code === 0 ? res.stdout : res.stderr);
-          if (res.code === 0 && parsed) {
-            return {
+          signalController.activeChild = null;
+
+          if (probe.ok) {
+            return finalizeResult({
               exitCode: 0,
               payload: {
-                ...parsed,
+                status: probe.status,
+                runState: probe.runState,
+                conversationId: probe.conversationId,
+                title: probe.title,
+                summary: probe.summary,
                 route: "agy",
                 harness: "agy",
                 pane_id: record.pane_id,
@@ -587,30 +880,35 @@ async function runCli() {
                 session_name: record.session_name,
                 native_ready: true,
               },
-            };
-          }
-          if (canTerminalFallback) {
-            return await delegateWezterm({
-              paneId: record.pane_id,
-              socket: targetSocket,
-              expectHarness: "agy",
-              checkOnly: true,
-              allowBusy: opts.allowBusy,
-              messageBytes: null,
-              inlineLarge: opts.inlineLarge,
-              fallbackFrom: "agy",
-              record,
-              secrets,
-              signalController,
             });
           }
-          return {
+          if (canTerminalFallback) {
+            return finalizeResult(
+              await delegateWezterm({
+                paneId: record.pane_id,
+                socket: targetSocket,
+                expectHarness: "agy",
+                checkOnly: true,
+                allowBusy: opts.allowBusy,
+                messageText: null,
+                messageByteLength: 0,
+                inlineLarge: opts.inlineLarge,
+                fallbackFrom: "agy",
+                record,
+                secrets,
+                signalController,
+              }),
+            );
+          }
+          return finalizeResult({
             exitCode: 1,
             payload: {
-              ...(parsed || {
-                status: "unreachable",
-                message: "Cannot reach target Antigravity language server",
-              }),
+              status: "unreachable",
+              runState: null,
+              conversationId,
+              title: null,
+              summary: null,
+              message: "Cannot reach target Antigravity language server",
               route: "agy",
               harness: "agy",
               pane_id: record.pane_id,
@@ -618,23 +916,28 @@ async function runCli() {
               session_name: record.session_name,
               native_ready: false,
             },
-          };
+          });
         }
 
-        const res = await runChildScript(SCRIPT_AGY, ["-"], {
-          env: childEnv,
-          stdin: messageBytes,
-          timeoutMs: 15000,
+        const res = await sendAgyMessage({
+          lsAddress,
+          csrfToken,
+          conversationId,
+          content: messageText,
+          ownConversationId: process.env.ANTIGRAVITY_CONVERSATION_ID,
+          env: process.env,
+          platform: process.platform,
+          requireIdle: opts.requireIdle,
           signalController,
+          extraSecrets: secrets,
         });
-        const parsed = parseJsonSafe(res.code === 0 ? res.stdout : res.stderr);
 
-        if (res.code === 0 && !res.timedOut && !res.interrupted) {
-          const advisory = advisoryFor("agy", messageBytes.length, opts.inlineLarge);
-          return {
+        if (res.ok && res.exitCode === 0) {
+          const advisory = advisoryFor("agy", deliveryByteLength, opts.inlineLarge);
+          return finalizeResult({
             exitCode: 0,
             payload: {
-              ...(parsed || { status: "submitted" }),
+              ...res.payload,
               route: "agy",
               harness: "agy",
               pane_id: record.pane_id,
@@ -642,17 +945,12 @@ async function runCli() {
               session_name: record.session_name,
               ...(advisory ? { advisory } : {}),
             },
-          };
+          });
         }
 
         // CRITICAL: Never fall back after unconfirmed delivery!
-        if (
-          res.code === 2 ||
-          parsed?.status === "unconfirmed" ||
-          res.timedOut ||
-          res.interrupted
-        ) {
-          return {
+        if (res.exitCode === 2 || res.payload?.status === "unconfirmed") {
+          return finalizeResult({
             exitCode: 2,
             payload: {
               status: "unconfirmed",
@@ -662,63 +960,83 @@ async function runCli() {
               session_id: record.session_id,
               session_name: record.session_name,
               message: scrubSecrets(
-                parsed?.message || "Native agy delivery is unconfirmed; inspect the receiver before resending",
+                res.payload?.message || "Native agy delivery is unconfirmed; inspect the receiver before resending",
                 secrets,
               ),
             },
-          };
-        }
-
-        if (res.code === 1 && parsed?.status === "not_sent" && canTerminalFallback) {
-          return await delegateWezterm({
-            paneId: record.pane_id,
-            socket: targetSocket,
-            expectHarness: "agy",
-            checkOnly: false,
-            allowBusy: opts.allowBusy,
-            messageBytes,
-            inlineLarge: opts.inlineLarge,
-            fallbackFrom: "agy",
-            record,
-            secrets,
-            signalController,
           });
         }
 
-        return {
+        if (res.payload?.status === "busy") {
+          return finalizeResult({
+            exitCode: 1,
+            payload: {
+              ...res.payload,
+              route: "agy",
+              harness: "agy",
+              pane_id: record.pane_id,
+              session_id: record.session_id,
+              session_name: record.session_name,
+            },
+          });
+        }
+
+        if (res.exitCode === 1 && res.payload?.status === "not_sent" && canTerminalFallback) {
+          return finalizeResult(
+            await delegateWezterm({
+              paneId: record.pane_id,
+              socket: targetSocket,
+              expectHarness: "agy",
+              checkOnly: false,
+              allowBusy: opts.allowBusy,
+              messageText,
+              messageByteLength: deliveryByteLength,
+              inlineLarge: opts.inlineLarge,
+              fallbackFrom: "agy",
+              record,
+              secrets,
+              signalController,
+            }),
+          );
+        }
+
+        return finalizeResult({
           exitCode: 1,
           payload: {
-            status: "not_sent",
+            ...(res.payload || { status: "not_sent" }),
             route: "agy",
             harness: "agy",
             pane_id: record.pane_id,
             session_id: record.session_id,
             session_name: record.session_name,
             message: scrubSecrets(
-              parsed?.message || "Native agy submission failed before launch",
+              res.payload?.message || "Native agy submission failed before launch",
               secrets,
             ),
           },
-        };
-      }
-
-      if (canTerminalFallback) {
-        return await delegateWezterm({
-          paneId: record.pane_id,
-          socket: targetSocket,
-          expectHarness: "agy",
-          checkOnly: opts.checkOnly,
-          allowBusy: opts.allowBusy,
-          messageBytes,
-          inlineLarge: opts.inlineLarge,
-          fallbackFrom: "agy",
-          record,
-          secrets,
-          signalController,
         });
       }
 
-      return {
+      if (canTerminalFallback) {
+        return finalizeResult(
+          await delegateWezterm({
+            paneId: record.pane_id,
+            socket: targetSocket,
+            expectHarness: "agy",
+            checkOnly: opts.checkOnly,
+            allowBusy: opts.allowBusy,
+            messageText,
+            messageByteLength: deliveryByteLength,
+            inlineLarge: opts.inlineLarge,
+            fallbackFrom: "agy",
+            record,
+            secrets,
+            signalController,
+          }),
+        );
+      }
+
+      return finalizeResult({
         exitCode: 1,
         payload: {
           status: "not_sent",
@@ -730,27 +1048,30 @@ async function runCli() {
           session_name: record.session_name,
           message: "Target agy pane lacks native credentials; pass --fallback-terminal to use WezTerm fallback",
         },
-      };
+      });
     }
 
     // Route 3: Codex or other harness without native credentials in pane registry
     if (canTerminalFallback) {
-      return await delegateWezterm({
-        paneId: record.pane_id,
-        socket: targetSocket,
-        expectHarness: record.harness,
-        checkOnly: opts.checkOnly,
-        allowBusy: opts.allowBusy,
-        messageBytes,
-        inlineLarge: opts.inlineLarge,
-        fallbackFrom: record.harness,
-        record,
-        secrets,
-        signalController,
-      });
+      return finalizeResult(
+        await delegateWezterm({
+          paneId: record.pane_id,
+          socket: targetSocket,
+          expectHarness: record.harness,
+          checkOnly: opts.checkOnly,
+          allowBusy: opts.allowBusy,
+          messageText,
+          messageByteLength: deliveryByteLength,
+          inlineLarge: opts.inlineLarge,
+          fallbackFrom: record.harness,
+          record,
+          secrets,
+          signalController,
+        }),
+      );
     }
 
-    return {
+    return finalizeResult({
       exitCode: 1,
       payload: {
         status: "not_sent",
@@ -762,7 +1083,7 @@ async function runCli() {
         session_name: record.session_name,
         message: "Use steer-codex.mjs for native Codex routing, or pass --fallback-terminal for WezTerm fallback",
       },
-    };
+    });
   } finally {
     process.off("SIGINT", onSignal);
     process.off("SIGTERM", onSignal);
@@ -779,11 +1100,14 @@ function isMainModule() {
 }
 
 if (isMainModule()) {
-  const { exitCode, payload } = await runCli();
+  const { exitCode, payload, opts } = await runCli();
   if (payload !== null) {
-    const serialized = JSON.stringify(payload);
-    if (exitCode === 0) console.log(serialized);
-    else console.error(serialized);
+    if (exitCode === 0) {
+      if (opts?.quiet) console.log(formatQuietOutput(opts, payload));
+      else console.log(JSON.stringify(payload));
+    } else {
+      console.error(JSON.stringify(payload));
+    }
   }
   process.exit(exitCode);
 }
