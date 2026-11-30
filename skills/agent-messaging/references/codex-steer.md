@@ -1,6 +1,16 @@
 # Send to a Codex chat
 
-Use [`steer-codex.mjs --auto`](#send) for ordinary CLI and Desktop delivery. A loaded chat on a reachable server starts a turn when idle or receives the input in its active turn. When the live route is unavailable, automatic mode can [queue once](#queue-fallback). Use [native queue](codex-queue.md) directly for an explicit request to defer.
+**Send to Codex now when possible; fall back to queue only when the live route is unavailable and no message was submitted.** Use [`steer-codex.mjs --auto`](#send) for ordinary CLI and Desktop delivery: it steers the active turn or starts one when idle, and falls back to [queue once](#queue-fallback) if the live route is unavailable. Set the receiver's explicit `TARGET_CODEX_HOME` for local fallback even when using a custom live endpoint.
+
+Mode selection:
+- `--auto`: default send-now with pre-submission queue fallback.
+- `--auto --no-queue`: immediate live delivery only (fail instead of queueing).
+- Omit `--auto`: guarded steer-only against the active turn.
+- Explicit request to defer: use [native queue](codex-queue.md). Report `queued` as queued; a loaded idle CLI or Desktop chat may start it promptly, while a busy chat normally waits for the next turn. Point to [manual Desktop Steer](#desktop-message-stays-queued) if the item is visible there.
+- Direct Codex CLI commands in Bash/Zsh: run `command codex` to bypass shell aliases injecting unsupported flags (the bundled script spawns its proxy executable directly).
+- Same-machine Linux Desktop sends: prefer its configured [private Unix socket](#connect-desktop-and-the-sender-to-one-server) as `TARGET_CODEX_ENDPOINT`.
+- Fresh task `send_message_to_thread` failure (`thread/resume` → `no rollout found`): if the receiver is already loaded on its daemon, `steer-codex.mjs --auto` can deliver the first message directly (see also [fresh Codex task queue](codex-queue.md#first-message-to-a-fresh-codex-task)).
+- If the skill changes during a long-lived session, reread `SKILL.md` and this reference before sending again.
 
 ## Target
 

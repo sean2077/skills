@@ -1,0 +1,555 @@
+#!/usr/bin/env python3
+"""Offline tests for skills/agent-executors/scripts/spawn-executor.mjs."""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+SPAWNER = ROOT / "skills/agent-executors/scripts/spawn-executor.mjs"
+MESSAGING_DIR = ROOT / "skills/agent-messaging"
+NODE = shutil.which("node")
+if NODE is None:
+    raise RuntimeError("Node.js is required to test spawn-executor.mjs")
+
+PRIVATE_SCREEN_SECRET = "TOP-SECRET-SCREEN-LINE-NEVER-LEAK"
+
+READY_CLAUDE_SCREEN = (
+    f"banner {PRIVATE_SCREEN_SECRET}\n"
+    "────────────────────────────────────────\n"
+    "❯ \n"
+    "────────────────────────────────────────\n"
+    "  ⏵⏵ bypass permissions on (shift+tab to cycle)   ? for shortcuts\n"
+)
+
+READY_AGY_SCREEN = (
+    "Antigravity CLI\n"
+    "› \n"
+    "  Ask anything · ? for help\n"
+)
+
+MOCK_WEZTERM = r"""
+import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
+
+const args = process.argv.slice(2);
+const statePath = process.env.FIXTURE_WEZ_STATE;
+const capturePath = process.env.FIXTURE_WEZ_CAPTURE;
+const stdinText = readFileSync(0).toString("utf8");
+
+appendFileSync(
+  capturePath,
+  JSON.stringify({
+    argv: args,
+    socket: process.env.WEZTERM_UNIX_SOCKET ?? null,
+    pane_env: process.env.WEZTERM_PANE ?? null,
+    stdin: stdinText,
+  }) + "\n",
+);
+
+const state = JSON.parse(readFileSync(statePath, "utf8"));
+if (args[0] !== "cli" || args[1] !== "--no-auto-start") {
+  process.stderr.write("unexpected command");
+  process.exit(2);
+}
+
+const sub = args[2];
+
+if (sub === "list") {
+  process.stdout.write(JSON.stringify(state.panes || []));
+  process.exit(0);
+}
+
+if (sub === "spawn") {
+  if (state.fail_spawn) {
+    process.stderr.write("spawn failed");
+    process.exit(1);
+  }
+  const newPaneId = state.spawn_pane_id ?? 7;
+  const newTabId = state.spawn_tab_id ?? 4;
+  const newWindowId = state.spawn_window_id ?? 0;
+  state.panes = state.panes || [];
+  state.panes.push({
+    pane_id: newPaneId,
+    tab_id: newTabId,
+    window_id: newWindowId,
+    title: "new-pane",
+    tty_name: null,
+  });
+  writeFileSync(statePath, JSON.stringify(state));
+  process.stdout.write(`${newPaneId}\n`);
+  process.exit(0);
+}
+
+if (sub === "set-tab-title") {
+  process.exit(0);
+}
+
+if (sub === "kill-pane") {
+  const idx = args.indexOf("--pane-id");
+  const target = idx >= 0 ? String(args[idx + 1]) : null;
+  state.killed = state.killed || [];
+  state.killed.push(target);
+  state.panes = (state.panes || []).filter(p => String(p.pane_id) !== target);
+  writeFileSync(statePath, JSON.stringify(state));
+  process.exit(0);
+}
+
+if (sub === "get-text") {
+  const seq = state.screens || [];
+  const count = state.get_count || 0;
+  state.get_count = count + 1;
+  let screen;
+  if (state.post_send_screen !== undefined) {
+    screen = state.post_send_screen;
+  } else if (seq.length > 0) {
+    screen = seq[Math.min(count, seq.length - 1)];
+  } else {
+    screen = "";
+  }
+  writeFileSync(statePath, JSON.stringify(state));
+  process.stdout.write(screen);
+  process.exit(0);
+}
+
+if (sub === "send-text") {
+  if (args.includes("--no-paste")) {
+    const seq = state.screens || [];
+    const last = seq.length > 0 ? seq[seq.length - 1] : "";
+    state.post_send_screen = last + "\n❯ submitted\n✶ Working… (esc to interrupt)\n";
+    writeFileSync(statePath, JSON.stringify(state));
+  }
+  process.exit(0);
+}
+
+process.exit(1);
+"""
+
+
+class SpawnExecutorTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="spawn-exec-")
+        self.addCleanup(self.temp.cleanup)
+        self.work = Path(self.temp.name)
+        self.checkout = self.work / "repo checkout"
+        self.checkout.mkdir()
+        self.panes_dir = self.work / "panes"
+        self.panes_dir.mkdir()
+        self.state_path = self.work / "wez-state.json"
+        self.capture_path = self.work / "wez-calls.jsonl"
+        self.mock_wez = self.work / "mock-wezterm.mjs"
+        self.mock_wez.write_text(MOCK_WEZTERM, encoding="utf-8")
+
+        self.socket = (
+            r"C:\Users\sean\.local\share\wezterm\gui-sock-main"
+            if os.name == "nt"
+            else "/run/user/1000/wezterm/gui-sock-main"
+        )
+        self.instance_key = "gui-sock-main"
+
+        self.env = os.environ.copy()
+        for key in list(self.env):
+            if key.startswith((
+                "WEZTERM_", "CLAUDE_CODE_", "ANTIGRAVITY_", "TARGET_",
+                "FIXTURE_", "AGENT_PANES_", "SPAWN_",
+            )):
+                del self.env[key]
+        for key in ("CLAUDECODE", "CLAUDE_PID", "NO_COLOR", "MESSAGING_SKILL_DIR"):
+            self.env.pop(key, None)
+
+        self.env.update({
+            "AGENT_PANES_DIR": str(self.panes_dir),
+            "WEZTERM_BIN": str(self.mock_wez),
+            "SPAWN_POLL_MS": "0",
+            "WEZTERM_SUBMIT_DELAY_MS": "0",
+            "FIXTURE_WEZ_STATE": str(self.state_path),
+            "FIXTURE_WEZ_CAPTURE": str(self.capture_path),
+            "PYTHONUTF8": "1",
+        })
+        self.write_state()
+
+    def write_state(self, **overrides):
+        state = {
+            "panes": [
+                {"pane_id": 2, "tab_id": 0, "window_id": 0, "title": "planner", "tty_name": None},
+            ],
+            "spawn_pane_id": 7,
+            "spawn_tab_id": 4,
+            "spawn_window_id": 0,
+            "screens": ["", "Loading...\n", READY_CLAUDE_SCREEN],
+        }
+        state.update(overrides)
+        self.state_path.write_text(json.dumps(state), encoding="utf-8")
+
+    def register_planner(self, pane_id="2", session_id="planner-sess-2"):
+        inst_dir = self.panes_dir / self.instance_key
+        inst_dir.mkdir(parents=True, exist_ok=True)
+        record = {
+            "version": 1,
+            "harness": "claude",
+            "pane_id": str(pane_id),
+            "wezterm_socket": self.socket,
+            "instance_key": self.instance_key,
+            "pid": os.getpid(),
+            "cwd": str(self.checkout),
+            "session_id": session_id,
+            "session_name": "planner",
+            "updated_at": "2026-11-30T10:00:00Z",
+            "native": {},
+        }
+        (inst_dir / f"{pane_id}.json").write_text(json.dumps(record), encoding="utf-8")
+
+    def run_spawner(self, *args, text=None, env=None):
+        result = subprocess.run(
+            [NODE, str(SPAWNER), *map(str, args)],
+            cwd=self.work,
+            env=self.env if env is None else env,
+            input=text if text is None or isinstance(text, bytes) else text.encode("utf-8"),
+            capture_output=True,
+            timeout=20,
+        )
+        result.stdout = result.stdout.decode("utf-8")
+        result.stderr = result.stderr.decode("utf-8")
+        return result
+
+    def calls(self):
+        if not self.capture_path.exists():
+            return []
+        return [json.loads(line) for line in self.capture_path.read_text(encoding="utf-8").splitlines()]
+
+    def eval_spawner(self, code: str):
+        full = f"import * as sp from {json.dumps(SPAWNER.as_uri())};\n{code}\n"
+        res = subprocess.run(
+            [NODE, "--input-type=module", "-e", full],
+            cwd=self.work,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=True,
+        )
+        return json.loads(res.stdout)
+
+    def test_happy_path_registry_recovery_title_poll_callback_and_task_file(self):
+        # Planner resolves from pane registry even with WEZTERM_* stripped from env!
+        self.register_planner("2", "planner-sess-2")
+        task_file = self.work / "T1-TASK.md"
+        task_file.write_text("# Task 1\nDo work\n", encoding="utf-8")
+        result_file = self.work / "T1-RESULT.md"
+
+        env = self.env.copy()
+        env["CLAUDE_CODE_SESSION_ID"] = "planner-sess-2"
+        res = self.run_spawner(
+            "--cwd", str(self.checkout),
+            "--title", "T1 perf-opt",
+            "--name", "exec-t1",
+            "--task-file", str(task_file),
+            "--reply-to-self",
+            "--result-file", str(result_file),
+            env=env,
+        )
+        self.assertEqual(0, res.returncode, f"stdout={res.stdout!r} stderr={res.stderr!r}")
+        self.assertEqual("", res.stderr)
+        self.assertNotIn(PRIVATE_SCREEN_SECRET, res.stdout)
+        data = json.loads(res.stdout)
+        self.assertEqual("started", data["status"])
+        self.assertEqual("7", data["pane_id"])
+        self.assertEqual("4", data["tab_id"])
+        self.assertEqual("0", data["window_id"])
+        self.assertEqual("claude", data["harness"])
+        self.assertEqual("T1 perf-opt", data["title"])
+        self.assertTrue(data["delivered"])
+        self.assertTrue(data["callback_armed"])
+        self.assertIsInstance(data["startup_ms"], int)
+
+        calls = self.calls()
+        subs = [c["argv"][2] for c in calls]
+        self.assertIn("spawn", subs)
+        self.assertIn("set-tab-title", subs)
+        self.assertIn("send-text", subs)
+        self.assertNotIn("kill-pane", subs)
+
+        spawn_call = next(c for c in calls if c["argv"][2] == "spawn")
+        self.assertEqual(self.socket, spawn_call["socket"])
+        self.assertIn("--pane-id", spawn_call["argv"])
+        self.assertEqual("2", spawn_call["argv"][spawn_call["argv"].index("--pane-id") + 1])
+        self.assertEqual(str(self.checkout.resolve()), spawn_call["argv"][spawn_call["argv"].index("--cwd") + 1])
+
+        title_call = next(c for c in calls if c["argv"][2] == "set-tab-title")
+        self.assertEqual(["cli", "--no-auto-start", "set-tab-title", "--pane-id", "7", "T1 perf-opt"], title_call["argv"])
+
+        send_calls = [c for c in calls if c["argv"][2] == "send-text"]
+        self.assertEqual(2, len(send_calls))
+        self.assertIn(str(task_file.resolve()), send_calls[0]["stdin"])
+        self.assertIn(str(result_file.resolve()), send_calls[0]["stdin"])
+        self.assertIn("pane 2", send_calls[0]["stdin"])
+        self.assertEqual("\r", send_calls[1]["stdin"])
+
+        # Verify pane-keyed one-shot callback contract
+        cb_path = self.panes_dir / "_callbacks" / f"pane__{self.instance_key}__7.json"
+        self.assertTrue(cb_path.is_file())
+        cb = json.loads(cb_path.read_text(encoding="utf-8"))
+        self.assertEqual(1, cb["version"])
+        self.assertEqual({"pane": "2", "socket": self.socket, "session": "", "name": ""}, cb["target"])
+        self.assertEqual("exec-t1 (pane 7)", cb["sender_label"])
+        self.assertEqual(str(result_file.resolve()), cb["result_file"])
+        self.assertFalse(cb["fallback_terminal"])
+        self.assertEqual(str(MESSAGING_DIR.resolve()), cb["skills_dir"])
+        self.assertIsInstance(cb["armed_at"], int)
+        if os.name != "nt":
+            self.assertEqual(0o600, cb_path.stat().st_mode & 0o777)
+
+    def test_happy_path_agy_harness_inline_task_and_quiet_output(self):
+        self.write_state(screens=[READY_AGY_SCREEN])
+        res = self.run_spawner(
+            "--cwd", str(self.checkout),
+            "--title", "Agy Worker",
+            "--harness", "agy",
+            "--planner-pane", "2",
+            "--planner-socket", self.socket,
+            "--task", "Check repository health and report.",
+            "--reply-to-pane", "2",
+            "--quiet",
+        )
+        self.assertEqual(0, res.returncode, res.stderr)
+        self.assertEqual("", res.stderr)
+        line = res.stdout.strip()
+        self.assertTrue(line.startswith("ok pane=7 tab=4 window=0 harness=agy delivered=true callback=true startup_ms="), line)
+
+        send_calls = [c for c in self.calls() if c["argv"][2] == "send-text"]
+        self.assertEqual("Check repository health and report.", send_calls[0]["stdin"])
+
+    def test_misplaced_window_auto_kills_pane(self):
+        self.write_state(spawn_window_id=99)
+        res = self.run_spawner(
+            "--cwd", str(self.checkout),
+            "--title", "T2 misplaced",
+            "--planner-pane", "2",
+            "--planner-socket", self.socket,
+            "--task", "Must not be sent",
+        )
+        self.assertEqual(1, res.returncode)
+        self.assertEqual("", res.stdout)
+        data = json.loads(res.stderr)
+        self.assertEqual("misplaced", data["status"])
+        self.assertEqual("0", data["expected_window_id"])
+        self.assertEqual("99", data["actual_window_id"])
+
+        calls = self.calls()
+        kill_calls = [c for c in calls if c["argv"][2] == "kill-pane"]
+        self.assertEqual(1, len(kill_calls))
+        self.assertEqual(["cli", "--no-auto-start", "kill-pane", "--pane-id", "7"], kill_calls[0]["argv"])
+        self.assertFalse(any(c["argv"][2] in ("set-tab-title", "send-text") for c in calls))
+
+    def test_transcript_saving_off_auto_kills_pane(self):
+        self.write_state(screens=[
+            "Claude Code\n❯ \n  Transcript saving is off · bypass permissions on\n",
+        ])
+        res = self.run_spawner(
+            "--cwd", str(self.checkout),
+            "--title", "T3 bad-env",
+            "--planner-pane", "2",
+            "--planner-socket", self.socket,
+            "--reply-to-self",
+            "--task", "Must not be sent",
+        )
+        self.assertEqual(1, res.returncode)
+        data = json.loads(res.stderr)
+        self.assertEqual("transcript_saving_off", data["status"])
+        calls = self.calls()
+        self.assertTrue(any(c["argv"] == ["cli", "--no-auto-start", "kill-pane", "--pane-id", "7"] for c in calls))
+        self.assertFalse(any(c["argv"][2] == "send-text" for c in calls))
+        self.assertFalse((self.panes_dir / "_callbacks" / f"pane__{self.instance_key}__7.json").exists())
+
+    def test_prompt_blocked_leaves_pane_open_with_concise_hint(self):
+        self.write_state(screens=[
+            f"unprinted {PRIVATE_SCREEN_SECRET}\nQuick safety check\nDo you trust the files in this folder?\n1. Yes, proceed\n2. No, exit\n",
+        ])
+        res = self.run_spawner(
+            "--cwd", str(self.checkout),
+            "--title", "T4 dialog",
+            "--planner-pane", "2",
+            "--planner-socket", self.socket,
+            "--task", "Wait for trust",
+        )
+        self.assertEqual(1, res.returncode)
+        self.assertEqual("", res.stdout)
+        self.assertNotIn(PRIVATE_SCREEN_SECRET, res.stderr)
+        data = json.loads(res.stderr)
+        self.assertEqual("prompt_blocked", data["status"])
+        self.assertEqual("7", data["pane_id"])
+        self.assertIn("Quick safety check", data["hint"])
+        calls = self.calls()
+        self.assertFalse(any(c["argv"][2] == "kill-pane" for c in calls), "prompt_blocked must leave pane open")
+        self.assertFalse(any(c["argv"][2] == "send-text" for c in calls))
+
+    def test_startup_timeout_leaves_pane_open_without_sending(self):
+        self.write_state(screens=["Loading...\n"])
+        res = self.run_spawner(
+            "--cwd", str(self.checkout),
+            "--title", "T5 slow",
+            "--planner-pane", "2",
+            "--planner-socket", self.socket,
+            "--ready-timeout-ms", "80",
+            "--task", "Too slow",
+        )
+        self.assertEqual(1, res.returncode)
+        data = json.loads(res.stderr)
+        self.assertEqual("startup_timeout", data["status"])
+        self.assertEqual("7", data["pane_id"])
+        self.assertFalse(any(c["argv"][2] == "send-text" for c in self.calls()))
+
+    def test_clean_env_argv_unix_and_windows_quoting(self):
+        res = self.eval_spawner(r"""
+        const unixDefault = sp.buildCleanLaunchArgv({
+          harness: "claude",
+          profile: "deepseek",
+          permissionMode: "yolo",
+          name: "exec t1's",
+          platform: "linux",
+          homeDir: "/home/my user",
+        });
+        const unixNarrow = sp.buildCleanLaunchArgv({
+          harness: "claude",
+          profile: "default",
+          effort: "high",
+          model: "claude-opus-4",
+          permissionMode: "default",
+          keepShell: true,
+          platform: "darwin",
+          homeDir: "/Users/alice",
+        });
+        const winClaude = sp.buildCleanLaunchArgv({
+          harness: "claude",
+          profile: "C:\\Users\\O'Brien Space\\.claude\\custom.json",
+          permissionMode: "yolo",
+          name: "exec 'quoted'",
+          keepShell: true,
+          platform: "win32",
+          homeDir: "C:\\Users\\O'Brien Space",
+        });
+        const winAgy = sp.buildCleanLaunchArgv({
+          harness: "agy",
+          platform: "win32",
+          homeDir: "C:\\Users\\sean",
+        });
+        console.log(JSON.stringify({ unixDefault, unixNarrow, winClaude, winAgy }));
+        """)
+
+        u = res["unixDefault"]
+        self.assertEqual(["sh", "-c"], u[:2])
+        self.assertEqual("spawn-executor", u[3])
+        self.assertEqual(
+            ["claude", "--settings", "/home/my user/.claude/deepseek.json", "--dangerously-skip-permissions", "--effort", "max", "-n", "exec t1's"],
+            u[4:],
+        )
+
+        un = res["unixNarrow"]
+        self.assertIn('exec "${SHELL:-sh}"', un[2])
+        self.assertNotIn("--settings", un[4:])
+        self.assertNotIn("--dangerously-skip-permissions", un[4:])
+        self.assertEqual(
+            ["claude", "--permission-mode", "default", "--effort", "high", "--model", "claude-opus-4"],
+            un[4:],
+        )
+
+        wc = res["winClaude"]
+        self.assertEqual(["pwsh", "-NoProfile", "-NoExit", "-Command"], wc[:4])
+        ps_cmd = wc[4]
+        self.assertIn("Remove-Item Env:NO_COLOR", ps_cmd)
+        self.assertIn("CLAUDECODE|CLAUDE_PID|CLAUDE_CODE_|ANTIGRAVITY_", ps_cmd)
+        self.assertIn(r"'C:\Users\O''Brien Space\.claude\custom.json'", ps_cmd)
+        self.assertIn("'exec ''quoted'''", ps_cmd)
+
+        wa = res["winAgy"]
+        self.assertEqual(["pwsh", "-NoProfile", "-Command"], wa[:3])
+        self.assertIn("& 'agy.exe' '--dangerously-skip-permissions'", wa[3])
+
+        # Verify agy permission modes map cleanly to agy CLI flags
+        agy_modes = self.eval_spawner("""
+        console.log(JSON.stringify({
+          yolo: sp.buildCleanLaunchArgv({ harness: "agy", permissionMode: "yolo", platform: "linux" }),
+          acceptEdits: sp.buildCleanLaunchArgv({ harness: "agy", permissionMode: "acceptEdits", platform: "linux" }),
+          plan: sp.buildCleanLaunchArgv({ harness: "agy", permissionMode: "plan", platform: "linux" }),
+          defaultMode: sp.buildCleanLaunchArgv({ harness: "agy", permissionMode: "default", platform: "linux" }),
+        }));
+        """)
+        self.assertEqual(["agy", "--dangerously-skip-permissions"], agy_modes["yolo"][4:])
+        self.assertEqual(["agy", "--mode", "accept-edits"], agy_modes["acceptEdits"][4:])
+        self.assertEqual(["agy", "--mode", "plan"], agy_modes["plan"][4:])
+        self.assertEqual(["agy"], agy_modes["defaultMode"][4:])
+
+        # Execute the real Unix clean-env wrapper on POSIX to verify env stripping & argument preservation
+        if os.name != "nt":
+            exec_argv = self.eval_spawner(f"""
+            console.log(JSON.stringify(sp.buildCleanLaunchArgv({{
+              harness: "agy",
+              platform: "linux",
+              agyBin: {json.dumps(sys.executable)},
+            }})));
+            """)
+            # Replace target command after "spawn-executor" to inspect cleaned environment
+            probe_cmd = exec_argv[:4] + [
+                sys.executable, "-c",
+                "import json, os, sys; print(json.dumps({"
+                "'args': sys.argv[1:], "
+                "'stripped': {k: os.environ.get(k) for k in ['NO_COLOR','CLAUDECODE','CLAUDE_PID','CLAUDE_CODE_CHILD_SESSION','ANTIGRAVITY_CSRF_TOKEN']}, "
+                "'kept': os.environ.get('CLAUDE_KEEP_TEST')"
+                "}))",
+                "path with spaces",
+                "quote's & $HOME",
+            ]
+            dirty_env = os.environ.copy()
+            dirty_env.update({
+                "NO_COLOR": "1",
+                "CLAUDECODE": "1",
+                "CLAUDE_PID": "99999",
+                "CLAUDE_CODE_CHILD_SESSION": "1",
+                "ANTIGRAVITY_CSRF_TOKEN": "secret-tok",
+                "CLAUDE_KEEP_TEST": "preserved",
+            })
+            run = subprocess.run(probe_cmd, env=dirty_env, capture_output=True, text=True, check=True, timeout=10)
+            observed = json.loads(run.stdout)
+            self.assertEqual(["path with spaces", "quote's & $HOME"], observed["args"])
+            self.assertEqual({
+                "NO_COLOR": None,
+                "CLAUDECODE": None,
+                "CLAUDE_PID": None,
+                "CLAUDE_CODE_CHILD_SESSION": None,
+                "ANTIGRAVITY_CSRF_TOKEN": None,
+            }, observed["stripped"])
+            self.assertEqual("preserved", observed["kept"])
+
+    def test_validation_rejects_bad_args_and_cmd_wrappers_before_spawn(self):
+        # Missing required flags
+        self.assertEqual(1, self.run_spawner("--title", "no-cwd").returncode)
+        self.assertEqual(1, self.run_spawner("--cwd", str(self.checkout)).returncode)
+        # Missing task file
+        self.assertEqual(
+            1,
+            self.run_spawner(
+                "--cwd", str(self.checkout), "--title", "bad-task-file",
+                "--task-file", str(self.work / "absent.md"),
+                "--planner-pane", "2", "--planner-socket", self.socket,
+            ).returncode,
+        )
+        # Reject .cmd wrapper
+        env = self.env.copy()
+        env["WEZTERM_BIN"] = str(self.work / "wezterm.cmd")
+        self.assertEqual(
+            1,
+            self.run_spawner(
+                "--cwd", str(self.checkout), "--title", "cmd-bin",
+                "--planner-pane", "2", "--planner-socket", self.socket,
+                env=env,
+            ).returncode,
+        )
+        self.assertEqual([], self.calls())
+
+
+if __name__ == "__main__":
+    unittest.main()

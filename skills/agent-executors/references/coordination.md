@@ -15,6 +15,15 @@ Write the task brief before spawning when the work is more than a one-shot excha
 
 If a handoff directory helps, keep one per campaign and add files only as needed. `T<N>-TASK.md`, `T<N>-RESULT.md`, and `T<N>-DECISION-*.md` are a familiar layout, not a required one.
 
+## Token-efficient coordination rules
+
+Keep planner and executor context lean to avoid redundant token generation and polling turns:
+
+- **Single-generation rule:** Never write a full final summary in your terminal output AND then regenerate/paste the same text into a peer message. Either relay your already-written response directly with `send-pane.mjs --from-transcript` or write the full report to a file (`RESULT.md`) and send a short `--file-pointer` / `--auto-file-pointer` message.
+- **Inline message budget (<= 15 lines):** Keep direct inline peer messages to at most 15 lines (~2 KiB). Anything longer (detailed logs, diffs, multi-section reports) belongs in a file sent via `--file-pointer <path>` or `--auto-file-pointer`.
+- **Zero-polling callbacks:** Arm a one-shot callback with `spawn-executor.mjs --reply-to-self` (or `send-pane.mjs --arm-reply-to <planner_pane>`) instead of spending planner turns polling `get-text` or `--check` while waiting for an executor to finish.
+- **Compact tool output:** Pass `--quiet` / `-q` to `spawn-executor.mjs` and `send-pane.mjs` during routine orchestration so tool results add only one line to model context.
+
 ## Messaging
 
 Keep tab lifecycle in `agent-executors` and delegate ongoing cross-session messaging to the host's built-in sender or `agent-messaging`:

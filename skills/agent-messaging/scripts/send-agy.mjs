@@ -1,44 +1,20 @@
 import { spawn } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
 import http from "node:http";
 import https from "node:https";
+import { fileURLToPath } from "node:url";
 
 const usage = [
-  "Usage: node send-agy.mjs [UTF8_FILE|-]",
+  "Usage: node send-agy.mjs [--require-idle | --probe] [UTF8_FILE|-]",
   "       node send-agy.mjs --check",
   "No argument: read MESSAGE. --check: query ConversationService/GetConversation without sending.",
+  "--require-idle: probe first and refuse running/cancelling targets with exit 1 (status: busy).",
+  "--probe: optional pre-send GetConversation probe (enriches runState, fails open).",
   "Target: TARGET_AGY_LS_ADDRESS, TARGET_AGY_CSRF_TOKEN and TARGET_AGY_CONVERSATION_ID. Optional AGY_BIN: native agy executable.",
 ].join("\n");
 
-const args = process.argv.slice(2);
-if (args.length === 1 && args[0] === "--help") {
-  console.log(usage);
-  process.exit(0);
-}
-
-function fail(message) {
-  console.error(JSON.stringify({ status: "not_sent", message }));
-  process.exit(1);
-}
-
-const checkOnly = args[0] === "--check";
-const [source, ...extra] = checkOnly ? args.slice(1) : args;
-if (extra.length || (checkOnly && source !== undefined)) fail(usage);
-
-const address = process.env.TARGET_AGY_LS_ADDRESS;
-const token = process.env.TARGET_AGY_CSRF_TOKEN;
-const conversation = process.env.TARGET_AGY_CONVERSATION_ID;
-// Keep every field mandatory: native agy 1.5.14 exits 0 silently without
-// sending when its address or token variable is absent.
-if (!address || !token || !conversation) {
-  fail("Require TARGET_AGY_LS_ADDRESS, TARGET_AGY_CSRF_TOKEN and TARGET_AGY_CONVERSATION_ID from the intended receiver");
-}
-if (conversation === process.env.ANTIGRAVITY_CONVERSATION_ID) {
-  fail("Target is the sender's own conversation; use the receiver's identity");
-}
-
-function parseProbeTimeout(fallback) {
-  const raw = process.env.AGY_PROBE_TIMEOUT_MS;
+export function parseAgyProbeTimeout(fallback, env = process.env) {
+  const raw = env?.AGY_PROBE_TIMEOUT_MS;
   if (!raw) return fallback;
   const num = Number(raw);
   if (!Number.isFinite(num) || num < 50) return fallback;
@@ -63,7 +39,18 @@ function sanitizeDisplay(value, secrets) {
   return text;
 }
 
-function probeConversation(lsAddress, csrfToken, conversationId, timeoutMs, abortSignal) {
+export function probeAgyConversation({
+  lsAddress,
+  csrfToken,
+  conversationId,
+  timeoutMs = 3000,
+  abortSignal = null,
+  extraSecrets = [],
+  env = process.env,
+} = {}) {
+  if (!lsAddress || !csrfToken || !conversationId) {
+    return Promise.resolve({ ok: false });
+  }
   let url;
   try {
     const raw = /^https?:\/\//i.test(lsAddress) ? lsAddress : `http://${lsAddress}`;
@@ -78,7 +65,7 @@ function probeConversation(lsAddress, csrfToken, conversationId, timeoutMs, abor
 
   const body = Buffer.from(JSON.stringify({ conversationId }), "utf8");
   const client = url.protocol === "https:" ? https : http;
-  const secrets = [csrfToken, process.env.ANTIGRAVITY_CSRF_TOKEN].filter(Boolean);
+  const secrets = [csrfToken, env?.ANTIGRAVITY_CSRF_TOKEN, ...extraSecrets].filter(Boolean);
 
   return new Promise(resolve => {
     let settled = false;
@@ -180,142 +167,454 @@ function probeConversation(lsAddress, csrfToken, conversationId, timeoutMs, abor
   });
 }
 
-if (checkOnly) {
-  const probeController = new AbortController();
-  const abortProbe = () => probeController.abort();
-  process.once("SIGINT", abortProbe);
-  process.once("SIGTERM", abortProbe);
-
-  const probe = await probeConversation(
-    address,
-    token,
-    conversation,
-    parseProbeTimeout(3000),
-    probeController.signal,
-  );
-  process.off("SIGINT", abortProbe);
-  process.off("SIGTERM", abortProbe);
-
-  if (!probe.ok) {
-    console.error(JSON.stringify({
-      status: "unreachable",
-      runState: null,
-      conversationId: conversation,
-      title: null,
-      summary: null,
-      message: "Cannot reach Antigravity ConversationService/GetConversation",
-    }));
-    process.exit(1);
+export async function sendAgyMessage({
+  lsAddress,
+  csrfToken,
+  conversationId,
+  content,
+  ownConversationId = undefined,
+  binary = undefined,
+  env = process.env,
+  platform = process.platform,
+  requireIdle = false,
+  probe = false,
+  probeTimeoutMs = undefined,
+  timeoutMs = 10000,
+  signalController = null,
+  extraSecrets = [],
+} = {}) {
+  // Keep every field mandatory: native agy 1.5.14 exits 0 silently without
+  // sending when its address or token variable is absent.
+  if (!lsAddress || !csrfToken || !conversationId) {
+    return {
+      ok: false,
+      exitCode: 1,
+      payload: {
+        status: "not_sent",
+        message: "Require TARGET_AGY_LS_ADDRESS, TARGET_AGY_CSRF_TOKEN and TARGET_AGY_CONVERSATION_ID from the intended receiver",
+      },
+    };
   }
-  console.log(JSON.stringify({
-    status: probe.status,
-    runState: probe.runState,
-    conversationId: probe.conversationId,
-    title: probe.title,
-    summary: probe.summary,
-  }));
-  process.exit(0);
-}
-
-const binary = process.env.AGY_BIN || (process.platform === "win32" ? "agy.exe" : "agy");
-if (/\.(cmd|bat)$/i.test(binary)) {
-  fail("Use a native AGY_BIN executable, not a shell wrapper");
-}
-
-let content = process.env.MESSAGE;
-if (source !== undefined) {
-  let bytes;
-  try {
-    bytes = readFileSync(source === "-" ? 0 : source);
-  } catch {
-    fail("Cannot read the message input");
+  const ownId = ownConversationId !== undefined ? ownConversationId : env?.ANTIGRAVITY_CONVERSATION_ID;
+  if (ownId && conversationId === ownId) {
+    return {
+      ok: false,
+      exitCode: 1,
+      payload: {
+        status: "not_sent",
+        message: "Target is the sender's own conversation; use the receiver's identity",
+      },
+    };
   }
-  try {
-    content = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
-  } catch {
-    fail("Cannot read the message input as UTF-8");
+
+  const agyBin = binary || env?.AGY_BIN || (platform === "win32" ? "agy.exe" : "agy");
+  if (/\.(cmd|bat)$/i.test(agyBin)) {
+    return {
+      ok: false,
+      exitCode: 1,
+      payload: {
+        status: "not_sent",
+        message: "Use a native AGY_BIN executable, not a shell wrapper",
+      },
+    };
   }
-}
-if (content === undefined) fail("Supply a UTF-8 file, - for stdin, or MESSAGE");
-if (content.includes("\0")) fail("Native agy message arguments cannot contain NUL");
 
-// Optional pre-send state probe: enriches success output with runState when
-// supported, and fails open to normal send if unavailable or unsupported.
-const probeController = new AbortController();
-let interruptedBeforeLaunch = false;
-const onPreLaunchSignal = () => {
-  interruptedBeforeLaunch = true;
-  probeController.abort();
-};
-process.once("SIGINT", onPreLaunchSignal);
-process.once("SIGTERM", onPreLaunchSignal);
+  if (content === undefined || content === null) {
+    return {
+      ok: false,
+      exitCode: 1,
+      payload: {
+        status: "not_sent",
+        message: "Supply a UTF-8 file, - for stdin, or MESSAGE",
+      },
+    };
+  }
+  const text = String(content);
+  if (text.includes("\0")) {
+    return {
+      ok: false,
+      exitCode: 1,
+      payload: {
+        status: "not_sent",
+        message: "Native agy message arguments cannot contain NUL",
+      },
+    };
+  }
 
-const preProbe = await probeConversation(
-  address,
-  token,
-  conversation,
-  parseProbeTimeout(1000),
-  probeController.signal,
-);
-process.off("SIGINT", onPreLaunchSignal);
-process.off("SIGTERM", onPreLaunchSignal);
-if (interruptedBeforeLaunch) {
-  fail("Interrupted before launching native agy");
-}
-const probedRunState = preProbe.ok && typeof preProbe.runState === "string" ? preProbe.runState : null;
+  // Skip GetConversation HTTP RTT on ordinary sends unless --require-idle or --probe is requested.
+  let probedRunState = null;
+  if (requireIdle || probe) {
+    const probeController = new AbortController();
+    const abortProbe = () => probeController.abort();
+    if (signalController) {
+      signalController.activeChild = {
+        handle: probeController,
+        kill: abortProbe,
+        stop: abortProbe,
+      };
+      if (signalController.aborted) {
+        return {
+          ok: false,
+          exitCode: 1,
+          payload: {
+            status: "not_sent",
+            message: "Interrupted before launching native agy",
+          },
+        };
+      }
+    }
 
-// Use the receiver's live server, not an inherited sender endpoint. A source
-// step from another language server is not valid receiver-side attribution.
-const env = {
-  ...process.env,
-  ANTIGRAVITY_LS_ADDRESS: address,
-  ANTIGRAVITY_CSRF_TOKEN: token,
-};
-for (const name of ["ANTIGRAVITY_SOURCE_METADATA", "ANTIGRAVITY_CONVERSATION_ID",
-  "ANTIGRAVITY_PROJECT_ID", "ANTIGRAVITY_TRAJECTORY_ID"]) delete env[name];
-let child;
-try {
-  child = spawn(binary, ["agentapi", "send-message", "--", conversation, content], {
-    env, stdio: "ignore", windowsHide: true, shell: false,
+    const preProbe = await probeAgyConversation({
+      lsAddress,
+      csrfToken,
+      conversationId,
+      timeoutMs: probeTimeoutMs ?? parseAgyProbeTimeout(1000, env),
+      abortSignal: probeController.signal,
+      extraSecrets,
+      env,
+    });
+    if (signalController && signalController.activeChild?.handle === probeController) {
+      signalController.activeChild = null;
+    }
+    if (preProbe.aborted || signalController?.aborted) {
+      return {
+        ok: false,
+        exitCode: 1,
+        payload: {
+          status: "not_sent",
+          message: "Interrupted before launching native agy",
+        },
+      };
+    }
+
+    if (requireIdle) {
+      if (!preProbe.ok) {
+        return {
+          ok: false,
+          exitCode: 1,
+          payload: {
+            status: "unreachable",
+            message: "Cannot verify idle state via Antigravity ConversationService/GetConversation",
+          },
+        };
+      }
+      if (preProbe.status === "running" || preProbe.status === "cancelling") {
+        return {
+          ok: false,
+          exitCode: 1,
+          payload: {
+            status: "busy",
+            reason: "busy",
+            runState: preProbe.runState,
+            message: "Target Antigravity conversation is busy; retry later or omit --require-idle",
+          },
+        };
+      }
+    }
+
+    probedRunState = preProbe.ok && typeof preProbe.runState === "string" ? preProbe.runState : null;
+  }
+
+  if (signalController?.aborted) {
+    return {
+      ok: false,
+      exitCode: 1,
+      payload: {
+        status: "not_sent",
+        message: "Interrupted before launching native agy",
+      },
+    };
+  }
+
+  // Use the receiver's live server, not an inherited sender endpoint. A source
+  // step from another language server is not valid receiver-side attribution.
+  const childEnv = {
+    ...env,
+    ANTIGRAVITY_LS_ADDRESS: lsAddress,
+    ANTIGRAVITY_CSRF_TOKEN: csrfToken,
+  };
+  for (const name of [
+    "ANTIGRAVITY_SOURCE_METADATA",
+    "ANTIGRAVITY_CONVERSATION_ID",
+    "ANTIGRAVITY_PROJECT_ID",
+    "ANTIGRAVITY_TRAJECTORY_ID",
+  ]) {
+    delete childEnv[name];
+  }
+
+  return new Promise(resolve => {
+    let child;
+    try {
+      child = spawn(agyBin, ["agentapi", "send-message", "--", conversationId, text], {
+        env: childEnv,
+        stdio: "ignore",
+        windowsHide: true,
+        shell: false,
+      });
+    } catch {
+      resolve({
+        ok: false,
+        exitCode: 1,
+        payload: {
+          status: "not_sent",
+          message: "Cannot launch native agy; check AGY_BIN and message argument size",
+        },
+      });
+      return;
+    }
+
+    let launched = false;
+    let finished = false;
+    let stopReason = null;
+
+    const finish = (status, message) => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      if (signalController && signalController.activeChild?.handle === child) {
+        signalController.activeChild = null;
+      }
+      const payload =
+        status === "submitted" && probedRunState
+          ? { status, runState: probedRunState, message }
+          : { status, message };
+      const exitCode = status === "submitted" ? 0 : status === "not_sent" ? 1 : 2;
+      resolve({ ok: status === "submitted", exitCode, payload });
+    };
+
+    const stop = message => {
+      if (finished || stopReason) return;
+      stopReason = message;
+      clearTimeout(timer);
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // Ignore already-exited child.
+      }
+    };
+
+    if (signalController) {
+      signalController.activeChild = {
+        handle: child,
+        kill: reason => stop(reason || "Native agy interrupted; inspect the receiver before resending"),
+        stop: reason => stop(reason || "Native agy interrupted; inspect the receiver before resending"),
+      };
+      if (signalController.aborted) {
+        stop("Native agy interrupted; inspect the receiver before resending");
+      }
+    }
+
+    const boundedTimeout =
+      typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0
+        ? Math.floor(timeoutMs)
+        : 10000;
+    const timer = setTimeout(
+      () => stop("Native agy timed out; inspect the receiver before resending"),
+      boundedTimeout,
+    );
+
+    child.once("spawn", () => {
+      launched = true;
+    });
+    child.once("error", () => {
+      finish(
+        launched ? "unconfirmed" : "not_sent",
+        launched
+          ? "Native agy failed after launch; inspect the receiver before resending"
+          : "Cannot launch native agy; check AGY_BIN and message argument size",
+      );
+    });
+    child.once("exit", code => {
+      if (stopReason) {
+        finish("unconfirmed", stopReason);
+      } else if (code === 0) {
+        finish("submitted", "Native agy reported success; model consumption is not confirmed");
+      } else {
+        finish("unconfirmed", "Native agy did not report success; inspect the receiver before resending");
+      }
+    });
   });
-} catch {
-  fail("Cannot launch native agy; check AGY_BIN and message argument size");
 }
 
-let launched = false, finished = false, stopReason;
-function stop(message) {
-  if (finished || stopReason) return;
-  stopReason = message;
-  clearTimeout(timer);
-  child.kill("SIGKILL");
-}
-const timer = setTimeout(() => stop("Native agy timed out; inspect the receiver before resending"), 10000);
-process.on("SIGINT", () => stop("Native agy interrupted; inspect the receiver before resending"));
-process.on("SIGTERM", () => stop("Native agy terminated; inspect the receiver before resending"));
+function parseArgs(argv) {
+  let help = false;
+  let checkOnly = false;
+  let requireIdle = false;
+  let probe = false;
+  const positional = [];
 
-function finish(status, message) {
-  if (finished) return;
-  finished = true;
-  clearTimeout(timer);
-  const payload = status === "submitted" && probedRunState
-    ? { status, runState: probedRunState, message }
-    : { status, message };
-  const output = JSON.stringify(payload);
-  if (status === "submitted") console.log(output);
-  else console.error(output);
-  process.exitCode = status === "submitted" ? 0 : status === "not_sent" ? 1 : 2;
-}
-
-child.once("spawn", () => { launched = true; });
-child.once("error", () => finish(launched ? "unconfirmed" : "not_sent", launched
-  ? "Native agy failed after launch; inspect the receiver before resending"
-  : "Cannot launch native agy; check AGY_BIN and message argument size"));
-child.once("exit", (code) => {
-  if (stopReason) {
-    finish("unconfirmed", stopReason);
-  } else if (code === 0) {
-    finish("submitted", "Native agy reported success; model consumption is not confirmed");
-  } else {
-    finish("unconfirmed", "Native agy did not report success; inspect the receiver before resending");
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === "--") {
+      positional.push(...argv.slice(i + 1));
+      break;
+    }
+    if (arg === "--help" || arg === "-h") {
+      help = true;
+    } else if (arg === "--check") {
+      checkOnly = true;
+    } else if (arg === "--require-idle") {
+      requireIdle = true;
+    } else if (arg === "--probe") {
+      probe = true;
+    } else if (arg.startsWith("-") && arg !== "-") {
+      return { error: `Unknown option: ${arg}` };
+    } else {
+      positional.push(arg);
+    }
   }
-});
+  return { help, checkOnly, requireIdle, probe, positional };
+}
+
+function isMainModule() {
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1]);
+  } catch {
+    return false;
+  }
+}
+
+async function runCli() {
+  const parsed = parseArgs(process.argv.slice(2));
+  if (parsed.help) {
+    console.log(usage);
+    return { exitCode: 0, payload: null };
+  }
+  if (parsed.error) {
+    return { exitCode: 1, payload: { status: "not_sent", message: parsed.error } };
+  }
+  if (
+    parsed.positional.length > 1 ||
+    (parsed.checkOnly && (parsed.positional.length > 0 || parsed.requireIdle || parsed.probe))
+  ) {
+    return { exitCode: 1, payload: { status: "not_sent", message: usage } };
+  }
+
+  const address = process.env.TARGET_AGY_LS_ADDRESS;
+  const token = process.env.TARGET_AGY_CSRF_TOKEN;
+  const conversation = process.env.TARGET_AGY_CONVERSATION_ID;
+  if (!address || !token || !conversation) {
+    return {
+      exitCode: 1,
+      payload: {
+        status: "not_sent",
+        message: "Require TARGET_AGY_LS_ADDRESS, TARGET_AGY_CSRF_TOKEN and TARGET_AGY_CONVERSATION_ID from the intended receiver",
+      },
+    };
+  }
+  if (conversation === process.env.ANTIGRAVITY_CONVERSATION_ID) {
+    return {
+      exitCode: 1,
+      payload: {
+        status: "not_sent",
+        message: "Target is the sender's own conversation; use the receiver's identity",
+      },
+    };
+  }
+
+  if (parsed.checkOnly) {
+    const probeController = new AbortController();
+    const abortProbe = () => probeController.abort();
+    process.once("SIGINT", abortProbe);
+    process.once("SIGTERM", abortProbe);
+
+    const probe = await probeAgyConversation({
+      lsAddress: address,
+      csrfToken: token,
+      conversationId: conversation,
+      timeoutMs: parseAgyProbeTimeout(3000, process.env),
+      abortSignal: probeController.signal,
+      env: process.env,
+    });
+    process.off("SIGINT", abortProbe);
+    process.off("SIGTERM", abortProbe);
+
+    if (!probe.ok) {
+      return {
+        exitCode: 1,
+        payload: {
+          status: "unreachable",
+          runState: null,
+          conversationId: conversation,
+          title: null,
+          summary: null,
+          message: "Cannot reach Antigravity ConversationService/GetConversation",
+        },
+      };
+    }
+    return {
+      exitCode: 0,
+      payload: {
+        status: probe.status,
+        runState: probe.runState,
+        conversationId: probe.conversationId,
+        title: probe.title,
+        summary: probe.summary,
+      },
+    };
+  }
+
+  let content = process.env.MESSAGE;
+  const source = parsed.positional[0];
+  if (source !== undefined) {
+    let bytes;
+    try {
+      bytes = readFileSync(source === "-" ? 0 : source);
+    } catch {
+      return { exitCode: 1, payload: { status: "not_sent", message: "Cannot read the message input" } };
+    }
+    try {
+      content = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+    } catch {
+      return { exitCode: 1, payload: { status: "not_sent", message: "Cannot read the message input as UTF-8" } };
+    }
+  }
+  if (content === undefined) {
+    return {
+      exitCode: 1,
+      payload: { status: "not_sent", message: "Supply a UTF-8 file, - for stdin, or MESSAGE" },
+    };
+  }
+
+  const signalController = { aborted: false, activeChild: null };
+  const onSigint = () => {
+    signalController.aborted = true;
+    signalController.activeChild?.stop("Native agy interrupted; inspect the receiver before resending");
+  };
+  const onSigterm = () => {
+    signalController.aborted = true;
+    signalController.activeChild?.stop("Native agy terminated; inspect the receiver before resending");
+  };
+  process.on("SIGINT", onSigint);
+  process.on("SIGTERM", onSigterm);
+
+  try {
+    const res = await sendAgyMessage({
+      lsAddress: address,
+      csrfToken: token,
+      conversationId: conversation,
+      content,
+      ownConversationId: process.env.ANTIGRAVITY_CONVERSATION_ID,
+      env: process.env,
+      platform: process.platform,
+      requireIdle: parsed.requireIdle,
+      probe: parsed.probe,
+      signalController,
+    });
+    return { exitCode: res.exitCode, payload: res.payload };
+  } finally {
+    process.off("SIGINT", onSigint);
+    process.off("SIGTERM", onSigterm);
+  }
+}
+
+if (isMainModule()) {
+  const { exitCode, payload } = await runCli();
+  if (payload !== null) {
+    const serialized = JSON.stringify(payload);
+    if (exitCode === 0) console.log(serialized);
+    else console.error(serialized);
+  }
+  process.exit(exitCode);
+}

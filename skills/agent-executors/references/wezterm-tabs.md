@@ -2,6 +2,25 @@
 
 Use the WezTerm CLI from the running fork (`wezterm` on Linux/macOS, `wezterm.exe` on Windows). Creating a tab and delivering its first task are separate operations; verify each one.
 
+## One-command launcher (`spawn-executor.mjs`)
+
+For routine launches, run `scripts/spawn-executor.mjs` instead of orchestrating the manual steps across multiple planner turns:
+
+```bash
+node "$SKILL_DIR/scripts/spawn-executor.mjs" \
+  --cwd "$checkout" --title "T1 short-topic" \
+  [--harness claude|agy] [--profile deepseek|default|<settings_path>] \
+  [--effort <level>] [--model <id>] [--permission-mode yolo|default|acceptEdits|plan] \
+  [--name "exec-t1"] [--planner-pane <id>] [--planner-socket <sock>] \
+  [--task "<brief>" | --task-file <abs_path> | -] \
+  [--reply-to-self | --reply-to-pane <id>] [--result-file <abs_path>] \
+  [--ready-timeout-ms 15000] [--keep-shell] [--quiet]
+```
+
+Locally in one process it resolves the planner's `(socket, pane_id)` via env or `pane-registry.mjs` (no `/proc`), builds clean-env argv stripping `NO_COLOR`/`CLAUDECODE`/`CLAUDE_PID`/`CLAUDE_CODE_*`/`ANTIGRAVITY_*` (POSIX `sh -c` on Unix, PowerShell `pwsh` on Windows), spawns in the same window, auto-kills on `window_id` mismatch (`misplaced`) or `Transcript saving is off` (`transcript_saving_off`), sets the tab title, polls `get-text` locally for TUI readiness (surfacing `prompt_blocked` with a short hint without dumping screens), arms a pane-keyed one-shot callback in `<registryRoot>/_callbacks/` when `--reply-to-*` is set, delivers the initial task in-process via `sendWeztermText`, and prints one compact JSON line (or 1-line summary with `--quiet`).
+
+Use the manual steps below when debugging a failed spawn, resolving an ambiguous multi-window setup, or working without Node.js.
+
 ## Resolve the GUI and window
 
 The executor tab must be created in the **same window** as the planner's tab. First select the correct GUI/mux instance, then use `spawn --pane-id` to derive the window from the planner pane; do not use `--new-window`. Pane/window numbers alone do not identify an instance.

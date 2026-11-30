@@ -1,9 +1,38 @@
-import { readdirSync, readFileSync, realpathSync } from "node:fs";
+import crypto from "node:crypto";
+import {
+  chmodSync,
+  closeSync,
+  fstatSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  readSync,
+  realpathSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const VALID_HARNESSES = new Set(["claude", "agy", "codex"]);
+const DEFAULT_MESSAGING_SKILLS_DIR = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "..",
+);
+const TAIL_CHUNK_SIZES = [64 * 1024, 512 * 1024, 4 * 1024 * 1024];
+const SKIP_AGY_TYPES = new Set([
+  "GENERIC",
+  "USER_INPUT",
+  "CHECKPOINT",
+  "SYSTEM_MESSAGE",
+  "tool_use",
+  "tool_result",
+  "thinking",
+]);
 
 function nonEmptyString(value) {
   return typeof value === "string" && value.trim().length > 0 ? value : null;
@@ -174,6 +203,7 @@ export function listRegisteredPanes(opts = {}) {
   for (const entry of dirEntries) {
     if (!entry.isDirectory()) continue;
     const dirName = entry.name;
+    if (dirName === "_callbacks") continue;
     if (filterKey && dirName !== filterKey) continue;
 
     const dirPath = path.join(rootDir, dirName);
@@ -237,6 +267,7 @@ export function resolveSelfPane(env = process.env, opts = {}) {
       harness: matching?.harness ?? (ccSessionId ? "claude" : agyConvId ? "agy" : null),
       session_id: matching?.session_id ?? ccSessionId ?? agyConvId ?? null,
       session_name: matching?.session_name ?? null,
+      transcript_path: matching?.transcript_path ?? null,
       pid: matching?.pid ?? null,
       source: "env",
     };
@@ -281,6 +312,7 @@ export function resolveSelfPane(env = process.env, opts = {}) {
     harness: matched.harness,
     session_id: matched.session_id,
     session_name: matched.session_name,
+    transcript_path: matched.transcript_path ?? null,
     pid: matched.pid,
     source: "registry",
   };
@@ -406,6 +438,407 @@ export function resolvePaneTarget(query = {}) {
   }
 
   return { ok: true, record, self };
+}
+
+function sanitizeCallbackSegment(value) {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  const safe = trimmed.replace(/[^A-Za-z0-9._-]/g, "_");
+  if (!safe || safe === "." || safe === "..") return null;
+  return safe;
+}
+
+function ensurePrivateDir(dirPath, platform = process.platform) {
+  mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+  if (platform !== "win32") {
+    try {
+      chmodSync(dirPath, 0o700);
+    } catch {
+      // Best-effort mode hardening.
+    }
+  }
+}
+
+function writePrivateFileAtomic(filePath, content, platform = process.platform) {
+  const dir = path.dirname(filePath);
+  ensurePrivateDir(dir, platform);
+  const tmpPath = path.join(dir, `.tmp.${process.pid}.${crypto.randomBytes(6).toString("hex")}`);
+  try {
+    writeFileSync(tmpPath, content, { encoding: "utf8", mode: 0o600, flag: "wx" });
+    if (platform !== "win32") {
+      try {
+        chmodSync(tmpPath, 0o600);
+      } catch {
+        // Best-effort mode hardening.
+      }
+    }
+    renameSync(tmpPath, filePath);
+  } catch (error) {
+    try {
+      unlinkSync(tmpPath);
+    } catch {
+      // Ignore cleanup failure.
+    }
+    throw error;
+  }
+}
+
+export function resolveWeztermBinary(
+  env = process.env,
+  platform = process.platform,
+  homeDir = os.homedir(),
+) {
+  const explicit = nonEmptyString(env?.WEZTERM_BIN);
+  if (explicit) return explicit;
+  const exeName = platform === "win32" ? "wezterm.exe" : "wezterm";
+  const pathApi =
+    platform === "win32" && !(process.platform !== "win32" && typeof homeDir === "string" && homeDir.startsWith("/"))
+      ? path.win32
+      : path.posix;
+  const candidates = [];
+  const exeDir =
+    nonEmptyString(env?.WEZTERM_EXECUTABLE_DIR) ||
+    (nonEmptyString(env?.WEZTERM_EXECUTABLE) ? pathApi.dirname(env.WEZTERM_EXECUTABLE.trim()) : null);
+  if (exeDir) candidates.push(pathApi.join(exeDir, exeName));
+  if (platform === "win32") {
+    candidates.push(pathApi.join(homeDir, ".local", "opt", "wezterm", "wezterm.exe"));
+    const localAppData = nonEmptyString(env?.LOCALAPPDATA);
+    if (localAppData) candidates.push(pathApi.join(localAppData, "Programs", "WezTerm", "wezterm.exe"));
+  } else {
+    candidates.push(pathApi.join(homeDir, ".local", "opt", "wezterm", "wezterm"));
+    candidates.push(pathApi.join(homeDir, ".local", "bin", "wezterm"));
+    if (platform === "darwin") {
+      candidates.push("/Applications/WezTerm.app/Contents/MacOS/wezterm");
+    }
+  }
+  for (const candidate of candidates) {
+    try {
+      if (statSync(candidate).isFile()) return candidate;
+    } catch {
+      // Try next candidate.
+    }
+  }
+  return exeName;
+}
+
+export function callbackDir(opts = {}) {
+  const env = opts.env ?? process.env;
+  const platform = opts.platform ?? process.platform;
+  const homeDir = opts.homeDir ?? os.homedir();
+  const root = opts.rootDir ?? registryRoot(env, platform, homeDir);
+  const useWin =
+    platform === "win32" && !(process.platform !== "win32" && typeof root === "string" && root.startsWith("/"));
+  return (useWin ? path.win32 : path.posix).join(root, "_callbacks");
+}
+
+export function armAgentCallback({
+  instanceKey = null,
+  socket = null,
+  paneId = null,
+  sessionId = null,
+  target,
+  senderLabel = "",
+  resultFile = "",
+  fallbackTerminal = false,
+  skillsDir = DEFAULT_MESSAGING_SKILLS_DIR,
+  env = process.env,
+  platform = process.platform,
+  homeDir = os.homedir(),
+  rootDir = undefined,
+  armedAt = Date.now(),
+} = {}) {
+  if (!target || typeof target !== "object") {
+    throw new Error("Callback target object is required");
+  }
+  const targetPane = target.pane !== null && target.pane !== undefined ? String(target.pane).trim() : "";
+  const targetSocket = nonEmptyString(target.socket) || "";
+  const targetSession = nonEmptyString(target.session) || "";
+  const targetName = nonEmptyString(target.name) || "";
+  if (!targetPane && !targetSession && !targetName) {
+    throw new Error("Callback target requires at least one of pane, session, or name");
+  }
+
+  let filename = null;
+  let keyType = null;
+  const cleanSession = nonEmptyString(sessionId);
+  if (cleanSession) {
+    const safeSession = sanitizeCallbackSegment(cleanSession);
+    if (!safeSession) {
+      throw new Error("Invalid sessionId for agent callback");
+    }
+    filename = `session__${safeSession}.json`;
+    keyType = "session";
+  } else {
+    const resolvedKey = nonEmptyString(instanceKey) || (socket ? instanceKeyFromSocket(socket, platform) : null);
+    const safeKey = sanitizeCallbackSegment(resolvedKey);
+    const paneStr = paneId !== null && paneId !== undefined ? String(paneId).trim() : "";
+    if (!safeKey || safeKey === "_nosock" || !/^\d+$/.test(paneStr)) {
+      throw new Error("Require either sessionId or valid (instanceKey, numeric paneId) for agent callback");
+    }
+    filename = `pane__${safeKey}__${paneStr}.json`;
+    keyType = "pane";
+  }
+
+  const root = rootDir ?? registryRoot(env, platform, homeDir);
+  ensurePrivateDir(root, platform);
+  const dir = callbackDir({ env, platform, homeDir, rootDir: root });
+  const filePath = path.join(dir, filename);
+
+  const payload = {
+    version: 1,
+    target: {
+      pane: targetPane,
+      socket: targetSocket,
+      session: targetSession,
+      name: targetName,
+    },
+    sender_label: nonEmptyString(senderLabel) || "",
+    result_file: nonEmptyString(resultFile) || "",
+    fallback_terminal: Boolean(fallbackTerminal),
+    skills_dir: nonEmptyString(skillsDir) || DEFAULT_MESSAGING_SKILLS_DIR,
+    armed_at: typeof armedAt === "number" && Number.isFinite(armedAt) ? armedAt : Date.now(),
+  };
+
+  writePrivateFileAtomic(filePath, JSON.stringify(payload) + "\n", platform);
+  return { path: filePath, filename, keyType, payload };
+}
+
+function extractTextFromContent(content) {
+  if (typeof content === "string") {
+    const trimmed = content.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  }
+  if (Array.isArray(content)) {
+    const parts = [];
+    for (const block of content) {
+      if (block && typeof block === "object" && block.type === "text" && typeof block.text === "string") {
+        const trimmed = block.text.trim();
+        if (trimmed.length > 0) parts.push(trimmed);
+      }
+    }
+    if (parts.length > 0) return parts.join("\n");
+  }
+  return null;
+}
+
+function parseAssistantEntry(obj, harnessHint) {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return null;
+  if (obj.isSidechain === true || obj.isApiErrorMessage === true) return null;
+
+  if (typeof obj.type === "string" && SKIP_AGY_TYPES.has(obj.type)) {
+    return null;
+  }
+
+  // Antigravity (agy) transcript_full.jsonl / transcript.jsonl entry.
+  if (typeof obj.type === "string" && obj.type.endsWith("_RESPONSE")) {
+    if (obj.source && obj.source !== "MODEL") return null;
+    const text = extractTextFromContent(obj.content);
+    return text ? { text, groupId: null } : null;
+  }
+
+  // Claude Code JSONL entry (or generic { role: "assistant", content } entry).
+  if (
+    obj.type === "assistant" ||
+    obj.message?.role === "assistant" ||
+    (!obj.type && obj.role === "assistant")
+  ) {
+    if (harnessHint === "agy" && obj.source && obj.source !== "MODEL") return null;
+    const text = extractTextFromContent(obj.message?.content ?? obj.content);
+    const groupId = nonEmptyString(obj.message?.id);
+    return text ? { text, groupId } : null;
+  }
+
+  return null;
+}
+
+function readTailChunk(fd, fileSize, chunkSize) {
+  const readLen = Math.min(fileSize, chunkSize);
+  const offset = fileSize - readLen;
+  const buf = Buffer.allocUnsafe(readLen);
+  let bytesRead = 0;
+  while (bytesRead < readLen) {
+    const n = readSync(fd, buf, bytesRead, readLen - bytesRead, offset + bytesRead);
+    if (n <= 0) break;
+    bytesRead += n;
+  }
+  const text = buf.subarray(0, bytesRead).toString("utf8");
+  return { text, offset, truncatedHead: offset > 0 };
+}
+
+function extractAssistantFromJsonlFile(filePath, harnessHint, maxBytes = 4 * 1024 * 1024) {
+  let fd;
+  try {
+    fd = openSync(filePath, "r");
+  } catch {
+    return null;
+  }
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.size <= 0) return null;
+    const fileSize = stat.size;
+    const cap = Math.max(64 * 1024, Math.min(Number(maxBytes) || 4 * 1024 * 1024, 16 * 1024 * 1024));
+    const sizes = TAIL_CHUNK_SIZES.filter(s => s < cap);
+    sizes.push(cap);
+
+    for (const chunkSize of sizes) {
+      const { text, truncatedHead } = readTailChunk(fd, fileSize, chunkSize);
+      const lines = text.split(/\r?\n/);
+      if (truncatedHead && lines.length > 0) {
+        // First slice may start mid-line or mid-UTF-8 codepoint.
+        lines.shift();
+      }
+
+      for (let i = lines.length - 1; i >= 0; i -= 1) {
+        const line = lines[i].trim();
+        if (!line) continue;
+        let obj;
+        try {
+          obj = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        const parsed = parseAssistantEntry(obj, harnessHint);
+        if (!parsed) continue;
+
+        if (parsed.groupId) {
+          const grouped = [parsed.text];
+          for (let j = i - 1; j >= 0; j -= 1) {
+            const prevLine = lines[j].trim();
+            if (!prevLine) continue;
+            let prevObj;
+            try {
+              prevObj = JSON.parse(prevLine);
+            } catch {
+              break;
+            }
+            if (!prevObj || typeof prevObj !== "object") break;
+            if (nonEmptyString(prevObj.message?.id) !== parsed.groupId) break;
+            const prevParsed = parseAssistantEntry(prevObj, harnessHint);
+            if (prevParsed) grouped.unshift(prevParsed.text);
+          }
+          return grouped.join("\n");
+        }
+        return parsed.text;
+      }
+
+      if (chunkSize >= fileSize) break;
+    }
+    return null;
+  } finally {
+    try {
+      closeSync(fd);
+    } catch {
+      // Ignore close error.
+    }
+  }
+}
+
+function findClaudeTranscriptFiles(sessionId, env, homeDir) {
+  const safeId = sanitizeCallbackSegment(sessionId);
+  if (!safeId) return [];
+  const configDir = nonEmptyString(env?.CLAUDE_CONFIG_DIR) || path.join(homeDir, ".claude");
+  const projectsDir = path.join(configDir, "projects");
+  let entries;
+  try {
+    entries = readdirSync(projectsDir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const found = [];
+  const targetName = `${safeId}.jsonl`;
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const candidate = path.join(projectsDir, entry.name, targetName);
+    try {
+      const st = statSync(candidate);
+      if (st.isFile()) found.push({ path: candidate, mtimeMs: st.mtimeMs });
+    } catch {
+      // Not in this project dir.
+    }
+  }
+  found.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  return found.map(item => item.path);
+}
+
+export function extractLastAssistantText({
+  harness = null,
+  transcriptPath = null,
+  sessionId = null,
+  env = process.env,
+  platform = process.platform,
+  homeDir = os.homedir(),
+  rootDir = undefined,
+  maxBytes = 4 * 1024 * 1024,
+} = {}) {
+  const explicitPath = nonEmptyString(transcriptPath);
+  const ccEnvId = nonEmptyString(env?.CLAUDE_CODE_SESSION_ID);
+  const agyEnvId = nonEmptyString(env?.ANTIGRAVITY_CONVERSATION_ID);
+
+  let resolvedHarness = nonEmptyString(harness);
+  if (!resolvedHarness) {
+    if (ccEnvId) resolvedHarness = "claude";
+    else if (agyEnvId) resolvedHarness = "agy";
+  }
+
+  let resolvedSessionId = nonEmptyString(sessionId);
+  if (!resolvedSessionId) {
+    if (resolvedHarness === "claude") resolvedSessionId = ccEnvId;
+    else if (resolvedHarness === "agy") resolvedSessionId = agyEnvId;
+    else resolvedSessionId = ccEnvId || agyEnvId;
+  }
+
+  const candidates = [];
+  const addCandidate = filePath => {
+    const clean = nonEmptyString(filePath);
+    if (clean && !candidates.includes(clean)) candidates.push(clean);
+  };
+
+  if (explicitPath) {
+    if (path.basename(explicitPath) === "transcript.jsonl") {
+      addCandidate(path.join(path.dirname(explicitPath), "transcript_full.jsonl"));
+    }
+    addCandidate(explicitPath);
+  } else {
+    const self = resolveSelfPane(env, { platform, homeDir, rootDir });
+    if (!resolvedHarness && self?.harness) resolvedHarness = self.harness;
+    if (!resolvedSessionId && self?.session_id) resolvedSessionId = self.session_id;
+
+    if (self?.transcript_path) {
+      if (
+        (resolvedHarness === "agy" || self.harness === "agy") &&
+        path.basename(self.transcript_path) === "transcript.jsonl"
+      ) {
+        addCandidate(path.join(path.dirname(self.transcript_path), "transcript_full.jsonl"));
+      }
+      addCandidate(self.transcript_path);
+    }
+
+    if ((resolvedHarness === "agy" || !resolvedHarness) && resolvedSessionId) {
+      const safeId = sanitizeCallbackSegment(resolvedSessionId);
+      if (safeId) {
+        const agyBase =
+          nonEmptyString(env?.ANTIGRAVITY_CLI_DATA_DIR) ||
+          nonEmptyString(env?.ANTIGRAVITY_APP_DATA_DIR) ||
+          path.join(homeDir, ".gemini", "antigravity-cli");
+        const logsDir = path.join(agyBase, "brain", safeId, ".system_generated", "logs");
+        addCandidate(path.join(logsDir, "transcript_full.jsonl"));
+        addCandidate(path.join(logsDir, "transcript.jsonl"));
+      }
+    }
+
+    if ((resolvedHarness === "claude" || !resolvedHarness) && resolvedSessionId) {
+      for (const filePath of findClaudeTranscriptFiles(resolvedSessionId, env, homeDir)) {
+        addCandidate(filePath);
+      }
+    }
+  }
+
+  for (const filePath of candidates) {
+    const text = extractAssistantFromJsonlFile(filePath, resolvedHarness, maxBytes);
+    if (text) return text;
+  }
+  return null;
 }
 
 function isMainModule() {

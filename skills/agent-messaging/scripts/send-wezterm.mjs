@@ -6,6 +6,7 @@ import {
   instanceKeyFromSocket,
   listRegisteredPanes,
   resolveSelfPane,
+  resolveWeztermBinary,
 } from "./pane-registry.mjs";
 
 const VALID_HARNESSES = new Set(["claude", "agy", "codex"]);
@@ -199,7 +200,8 @@ function spawnCommand(binary, args, opts = {}) {
     };
 
     if (opts.signalController) {
-      opts.signalController.activeChild = { kill: () => killChild("signal") };
+      const stopFn = () => killChild("signal");
+      opts.signalController.activeChild = { kill: stopFn, stop: stopFn };
       if (opts.signalController.aborted) {
         killChild("signal");
       }
@@ -440,6 +442,405 @@ function readMessageInput(source, env) {
   return { content };
 }
 
+async function executeWeztermOperation({
+  paneId,
+  socket = null,
+  content = null,
+  expectHarness = null,
+  checkOnly = false,
+  allowBusy = false,
+  allowSelf = false,
+  skipProcessCheck = false,
+  env = process.env,
+  platform = process.platform,
+  binary = null,
+  submitDelayMs = undefined,
+  signalController = null,
+} = {}) {
+  const paneStr = paneId !== null && paneId !== undefined ? String(paneId) : null;
+  if (paneStr === null || !/^\d+$/.test(paneStr)) {
+    return { exitCode: 1, payload: { status: "not_sent", message: "Require numeric --pane <id>" } };
+  }
+  if (expectHarness !== null && expectHarness !== undefined && !VALID_HARNESSES.has(expectHarness)) {
+    return {
+      exitCode: 1,
+      payload: { status: "not_sent", message: "--expect must be one of claude, agy, or codex" },
+    };
+  }
+
+  const resolvedSocket = socket || env?.WEZTERM_UNIX_SOCKET;
+  if (!resolvedSocket || !resolvedSocket.trim()) {
+    return {
+      exitCode: 1,
+      payload: {
+        status: "not_sent",
+        message: "Require explicit --socket or WEZTERM_UNIX_SOCKET; refusing bare default instance",
+      },
+    };
+  }
+
+  const resolvedBin = binary || resolveWeztermBinary(env, platform);
+  if (/\.(cmd|bat)$/i.test(resolvedBin)) {
+    return {
+      exitCode: 1,
+      payload: { status: "not_sent", message: "Use a native WEZTERM_BIN executable, not a shell wrapper" },
+    };
+  }
+
+  if (!allowSelf) {
+    const targetInstance = instanceKeyFromSocket(resolvedSocket, platform);
+    const envPane = env?.WEZTERM_PANE;
+    const envSock = env?.WEZTERM_UNIX_SOCKET;
+    if (
+      envPane &&
+      envSock &&
+      String(envPane) === paneStr &&
+      instanceKeyFromSocket(envSock, platform) === targetInstance
+    ) {
+      return {
+        exitCode: 1,
+        payload: { status: "not_sent", message: "Target is the sender's own WezTerm pane" },
+      };
+    }
+    const self = resolveSelfPane(env, { platform });
+    if (
+      self &&
+      self.pane_id === paneStr &&
+      self.instance_key === targetInstance &&
+      self.instance_key !== "_nosock"
+    ) {
+      return {
+        exitCode: 1,
+        payload: { status: "not_sent", message: "Target is the sender's own WezTerm pane" },
+      };
+    }
+  }
+
+  if (!checkOnly) {
+    if (content === undefined || content === null) {
+      return {
+        exitCode: 1,
+        payload: { status: "not_sent", message: "Supply a UTF-8 file, - for stdin, or MESSAGE" },
+      };
+    }
+    const text = String(content);
+    if (text.includes("\0")) {
+      return {
+        exitCode: 1,
+        payload: { status: "not_sent", message: "Terminal message cannot contain NUL bytes" },
+      };
+    }
+    if (text.length === 0) {
+      return {
+        exitCode: 1,
+        payload: { status: "not_sent", message: "Refusing to send an empty message to a terminal pane" },
+      };
+    }
+  }
+
+  const wezEnv = { ...env, WEZTERM_UNIX_SOCKET: resolvedSocket };
+  delete wezEnv.WEZTERM_PANE;
+
+  // Guardrail (b): confirm target pane exists in this WezTerm instance.
+  const listRes = await spawnCommand(resolvedBin, ["cli", "--no-auto-start", "list", "--format", "json"], {
+    env: wezEnv,
+    timeoutMs: 8000,
+    signalController,
+  });
+  if (!listRes.launched || listRes.error || listRes.timedOut || listRes.interrupted || listRes.code !== 0) {
+    return {
+      exitCode: 1,
+      payload: {
+        status: "not_sent",
+        message: "Cannot query target WezTerm instance via wezterm cli list",
+      },
+    };
+  }
+
+  let panes;
+  try {
+    panes = JSON.parse(listRes.stdout);
+    if (!Array.isArray(panes)) throw new Error("not array");
+  } catch {
+    return {
+      exitCode: 1,
+      payload: { status: "not_sent", message: "Invalid JSON from wezterm cli list" },
+    };
+  }
+
+  const paneInfo = panes.find(item => item && String(item.pane_id) === paneStr);
+  if (!paneInfo) {
+    return {
+      exitCode: 1,
+      payload: {
+        status: "not_found",
+        pane_id: paneStr,
+        harness: null,
+        title: null,
+        message: "Target pane not found in WezTerm instance",
+      },
+    };
+  }
+
+  const title = typeof paneInfo.title === "string"
+    ? paneInfo.title.slice(0, 160)
+    : typeof paneInfo.tab_title === "string"
+      ? paneInfo.tab_title.slice(0, 160)
+      : "";
+  const ttyName = typeof paneInfo.tty_name === "string" ? paneInfo.tty_name : null;
+
+  // Guardrail (c): foreground process verification (Tier 1 registry -> Tier 2 Unix ps / Win fail-closed).
+  // Programmatic callers (e.g. spawn-executor.mjs delivering to a pane it just spawned) may set skipProcessCheck.
+  let harness = expectHarness ?? null;
+  if (!skipProcessCheck) {
+    const procCheck = await verifyForegroundProcess({
+      paneId: paneStr,
+      socket: resolvedSocket,
+      ttyName,
+      expectHarness,
+      env,
+      platform,
+      signalController,
+    });
+    if (!procCheck.ok) {
+      return {
+        exitCode: 1,
+        payload: {
+          status: procCheck.status,
+          pane_id: paneStr,
+          harness: procCheck.harness ?? null,
+          title,
+          message: procCheck.message,
+        },
+      };
+    }
+    harness = procCheck.harness;
+  }
+
+  // Guardrail (d): local screen-tail check (never dumps screen text).
+  const beforeRes = await spawnCommand(resolvedBin, ["cli", "--no-auto-start", "get-text", "--pane-id", paneStr], {
+    env: wezEnv,
+    timeoutMs: 8000,
+    signalController,
+  });
+  if (!beforeRes.launched || beforeRes.error || beforeRes.timedOut || beforeRes.interrupted || beforeRes.code !== 0) {
+    return {
+      exitCode: 1,
+      payload: {
+        status: "not_sent",
+        pane_id: paneStr,
+        harness,
+        title,
+        message: "Cannot read target pane screen state before sending",
+      },
+    };
+  }
+
+  const beforeState = classifyScreenTail(beforeRes.stdout);
+  if (beforeState === "refused_shell_active") {
+    return {
+      exitCode: 1,
+      payload: {
+        status: "refused_shell_active",
+        pane_id: paneStr,
+        harness,
+        title,
+        message: "Target pane tail shows an active shell prompt; refusing terminal input",
+      },
+    };
+  }
+  if (beforeState === "prompt_blocked") {
+    return {
+      exitCode: 1,
+      payload: {
+        status: "prompt_blocked",
+        pane_id: paneStr,
+        harness,
+        title,
+        message: "Target pane shows a blocking prompt or dialog; resolve it before sending",
+      },
+    };
+  }
+
+  if (checkOnly) {
+    return {
+      exitCode: 0,
+      payload: {
+        status: beforeState,
+        pane_id: paneStr,
+        harness,
+        title,
+      },
+    };
+  }
+
+  if (beforeState === "busy" && !allowBusy) {
+    return {
+      exitCode: 1,
+      payload: {
+        status: "not_sent",
+        reason: "busy",
+        pane_id: paneStr,
+        harness,
+        title,
+        message: "Target pane appears busy; pass --allow-busy to submit anyway",
+      },
+    };
+  }
+
+  // Guardrail (e): bracketed paste via stdin -> brief delay -> --no-paste "\r" -> single read-back.
+  const pasteRes = await spawnCommand(resolvedBin, ["cli", "--no-auto-start", "send-text", "--pane-id", paneStr], {
+    env: wezEnv,
+    stdin: Buffer.from(String(content), "utf8"),
+    timeoutMs: 10000,
+    signalController,
+  });
+  if (!pasteRes.launched) {
+    return {
+      exitCode: 1,
+      payload: {
+        status: "not_sent",
+        pane_id: paneStr,
+        harness,
+        title,
+        message: "Cannot launch wezterm cli send-text",
+      },
+    };
+  }
+  if (pasteRes.error || pasteRes.timedOut || pasteRes.interrupted || pasteRes.code !== 0) {
+    return {
+      exitCode: 2,
+      payload: {
+        status: "unconfirmed",
+        pane_id: paneStr,
+        harness,
+        title,
+        message: "Bracketed paste did not complete cleanly; inspect the pane before resending",
+      },
+    };
+  }
+
+  const delayMs =
+    submitDelayMs !== undefined
+      ? parseDelayMs(submitDelayMs, 150)
+      : parseDelayMs(env?.WEZTERM_SUBMIT_DELAY_MS, 150);
+  await sleep(delayMs);
+  if (signalController?.aborted) {
+    return {
+      exitCode: 2,
+      payload: {
+        status: "unconfirmed",
+        pane_id: paneStr,
+        harness,
+        title,
+        message: "Interrupted after paste before submitting Enter; inspect the pane before resending",
+      },
+    };
+  }
+
+  const enterRes = await spawnCommand(
+    resolvedBin,
+    ["cli", "--no-auto-start", "send-text", "--no-paste", "--pane-id", paneStr],
+    {
+      env: wezEnv,
+      stdin: Buffer.from("\r", "utf8"),
+      timeoutMs: 10000,
+      signalController,
+    },
+  );
+  if (!enterRes.launched || enterRes.error || enterRes.timedOut || enterRes.interrupted || enterRes.code !== 0) {
+    return {
+      exitCode: 2,
+      payload: {
+        status: "unconfirmed",
+        pane_id: paneStr,
+        harness,
+        title,
+        message: "Enter key submission failed after paste; inspect the pane before resending",
+      },
+    };
+  }
+
+  await sleep(Math.min(delayMs, 100));
+  const afterRes = await spawnCommand(resolvedBin, ["cli", "--no-auto-start", "get-text", "--pane-id", paneStr], {
+    env: wezEnv,
+    timeoutMs: 8000,
+    signalController,
+  });
+  if (!afterRes.launched || afterRes.error || afterRes.timedOut || afterRes.interrupted || afterRes.code !== 0) {
+    return {
+      exitCode: 2,
+      payload: {
+        status: "unconfirmed",
+        pane_id: paneStr,
+        harness,
+        title,
+        message: "Submitted input but read-back verification failed; inspect the pane before resending",
+      },
+    };
+  }
+
+  const afterState = classifyScreenTail(afterRes.stdout);
+  if (afterState === "prompt_blocked") {
+    return {
+      exitCode: 2,
+      payload: {
+        status: "unconfirmed",
+        reason: "prompt_blocked_after_send",
+        pane_id: paneStr,
+        harness,
+        title,
+        message: "A blocking prompt appeared after submission; inspect the pane before resending",
+      },
+    };
+  }
+  if (afterState === "refused_shell_active") {
+    return {
+      exitCode: 2,
+      payload: {
+        status: "unconfirmed",
+        reason: "shell_active_after_send",
+        pane_id: paneStr,
+        harness,
+        title,
+        message: "A shell prompt appeared after submission; inspect the pane before resending",
+      },
+    };
+  }
+  if (afterRes.stdout === beforeRes.stdout) {
+    return {
+      exitCode: 2,
+      payload: {
+        status: "unconfirmed",
+        reason: "screen_unchanged",
+        pane_id: paneStr,
+        harness,
+        title,
+        message: "Pane screen did not change on read-back; inspect the pane before resending",
+      },
+    };
+  }
+
+  return {
+    exitCode: 0,
+    payload: {
+      status: "submitted",
+      pane_id: paneStr,
+      harness,
+      title,
+      message: "Submitted via WezTerm terminal fallback; model consumption is not confirmed",
+    },
+  };
+}
+
+export async function checkWeztermPane(opts = {}) {
+  return executeWeztermOperation({ ...opts, checkOnly: true });
+}
+
+export async function sendWeztermText(opts = {}) {
+  return executeWeztermOperation({ ...opts, checkOnly: false });
+}
+
 async function runCli() {
   const parsed = parseArgs(process.argv.slice(2));
   if (parsed.help) {
@@ -451,61 +852,6 @@ async function runCli() {
   }
   if (parsed.positional.length > 1 || (parsed.checkOnly && parsed.positional.length > 0)) {
     return { exitCode: 1, payload: { status: "not_sent", message: usage } };
-  }
-  if (parsed.pane === null || !/^\d+$/.test(parsed.pane)) {
-    return { exitCode: 1, payload: { status: "not_sent", message: "Require numeric --pane <id>" } };
-  }
-  if (parsed.expectHarness !== null && !VALID_HARNESSES.has(parsed.expectHarness)) {
-    return {
-      exitCode: 1,
-      payload: { status: "not_sent", message: "--expect must be one of claude, agy, or codex" },
-    };
-  }
-
-  const socket = parsed.socket || process.env.WEZTERM_UNIX_SOCKET;
-  if (!socket || !socket.trim()) {
-    return {
-      exitCode: 1,
-      payload: {
-        status: "not_sent",
-        message: "Require explicit --socket or WEZTERM_UNIX_SOCKET; refusing bare default instance",
-      },
-    };
-  }
-
-  const binary = process.env.WEZTERM_BIN || (process.platform === "win32" ? "wezterm.exe" : "wezterm");
-  if (/\.(cmd|bat)$/i.test(binary)) {
-    return {
-      exitCode: 1,
-      payload: { status: "not_sent", message: "Use a native WEZTERM_BIN executable, not a shell wrapper" },
-    };
-  }
-
-  const targetInstance = instanceKeyFromSocket(socket, process.platform);
-  const envPane = process.env.WEZTERM_PANE;
-  const envSock = process.env.WEZTERM_UNIX_SOCKET;
-  if (
-    envPane &&
-    envSock &&
-    String(envPane) === parsed.pane &&
-    instanceKeyFromSocket(envSock, process.platform) === targetInstance
-  ) {
-    return {
-      exitCode: 1,
-      payload: { status: "not_sent", message: "Target is the sender's own WezTerm pane" },
-    };
-  }
-  const self = resolveSelfPane(process.env);
-  if (
-    self &&
-    self.pane_id === parsed.pane &&
-    self.instance_key === targetInstance &&
-    self.instance_key !== "_nosock"
-  ) {
-    return {
-      exitCode: 1,
-      payload: { status: "not_sent", message: "Target is the sender's own WezTerm pane" },
-    };
   }
 
   let content = null;
@@ -525,294 +871,18 @@ async function runCli() {
   process.on("SIGINT", onSignal);
   process.on("SIGTERM", onSignal);
 
-  const wezEnv = { ...process.env, WEZTERM_UNIX_SOCKET: socket };
-  delete wezEnv.WEZTERM_PANE;
-
   try {
-    // Guardrail (b): confirm target pane exists in this WezTerm instance.
-    const listRes = await spawnCommand(binary, ["cli", "list", "--format", "json"], {
-      env: wezEnv,
-      timeoutMs: 8000,
-      signalController,
-    });
-    if (!listRes.launched || listRes.error || listRes.timedOut || listRes.interrupted || listRes.code !== 0) {
-      return {
-        exitCode: 1,
-        payload: {
-          status: "not_sent",
-          message: "Cannot query target WezTerm instance via wezterm cli list",
-        },
-      };
-    }
-
-    let panes;
-    try {
-      panes = JSON.parse(listRes.stdout);
-      if (!Array.isArray(panes)) throw new Error("not array");
-    } catch {
-      return {
-        exitCode: 1,
-        payload: { status: "not_sent", message: "Invalid JSON from wezterm cli list" },
-      };
-    }
-
-    const paneInfo = panes.find(item => item && String(item.pane_id) === parsed.pane);
-    if (!paneInfo) {
-      return {
-        exitCode: 1,
-        payload: {
-          status: "not_found",
-          pane_id: parsed.pane,
-          harness: null,
-          title: null,
-          message: "Target pane not found in WezTerm instance",
-        },
-      };
-    }
-
-    const title = typeof paneInfo.title === "string"
-      ? paneInfo.title.slice(0, 160)
-      : typeof paneInfo.tab_title === "string"
-        ? paneInfo.tab_title.slice(0, 160)
-        : "";
-    const ttyName = typeof paneInfo.tty_name === "string" ? paneInfo.tty_name : null;
-
-    // Guardrail (c): foreground process verification (Tier 1 registry -> Tier 2 Unix ps / Win fail-closed).
-    const procCheck = await verifyForegroundProcess({
+    return await executeWeztermOperation({
       paneId: parsed.pane,
-      socket,
-      ttyName,
+      socket: parsed.socket,
+      content,
       expectHarness: parsed.expectHarness,
+      checkOnly: parsed.checkOnly,
+      allowBusy: parsed.allowBusy,
       env: process.env,
       platform: process.platform,
       signalController,
     });
-    if (!procCheck.ok) {
-      return {
-        exitCode: 1,
-        payload: {
-          status: procCheck.status,
-          pane_id: parsed.pane,
-          harness: procCheck.harness ?? null,
-          title,
-          message: procCheck.message,
-        },
-      };
-    }
-
-    const harness = procCheck.harness;
-
-    // Guardrail (d): local screen-tail check (never dumps screen text).
-    const beforeRes = await spawnCommand(binary, ["cli", "get-text", "--pane-id", parsed.pane], {
-      env: wezEnv,
-      timeoutMs: 8000,
-      signalController,
-    });
-    if (!beforeRes.launched || beforeRes.error || beforeRes.timedOut || beforeRes.interrupted || beforeRes.code !== 0) {
-      return {
-        exitCode: 1,
-        payload: {
-          status: "not_sent",
-          pane_id: parsed.pane,
-          harness,
-          title,
-          message: "Cannot read target pane screen state before sending",
-        },
-      };
-    }
-
-    const beforeState = classifyScreenTail(beforeRes.stdout);
-    if (beforeState === "refused_shell_active") {
-      return {
-        exitCode: 1,
-        payload: {
-          status: "refused_shell_active",
-          pane_id: parsed.pane,
-          harness,
-          title,
-          message: "Target pane tail shows an active shell prompt; refusing terminal input",
-        },
-      };
-    }
-    if (beforeState === "prompt_blocked") {
-      return {
-        exitCode: 1,
-        payload: {
-          status: "prompt_blocked",
-          pane_id: parsed.pane,
-          harness,
-          title,
-          message: "Target pane shows a blocking prompt or dialog; resolve it before sending",
-        },
-      };
-    }
-
-    if (parsed.checkOnly) {
-      return {
-        exitCode: 0,
-        payload: {
-          status: beforeState,
-          pane_id: parsed.pane,
-          harness,
-          title,
-        },
-      };
-    }
-
-    if (beforeState === "busy" && !parsed.allowBusy) {
-      return {
-        exitCode: 1,
-        payload: {
-          status: "not_sent",
-          reason: "busy",
-          pane_id: parsed.pane,
-          harness,
-          title,
-          message: "Target pane appears busy; pass --allow-busy to submit anyway",
-        },
-      };
-    }
-
-    // Guardrail (e): bracketed paste via stdin -> brief delay -> --no-paste "\r" -> single read-back.
-    const pasteRes = await spawnCommand(binary, ["cli", "send-text", "--pane-id", parsed.pane], {
-      env: wezEnv,
-      stdin: Buffer.from(content, "utf8"),
-      timeoutMs: 10000,
-      signalController,
-    });
-    if (!pasteRes.launched) {
-      return {
-        exitCode: 1,
-        payload: {
-          status: "not_sent",
-          pane_id: parsed.pane,
-          harness,
-          title,
-          message: "Cannot launch wezterm cli send-text",
-        },
-      };
-    }
-    if (pasteRes.error || pasteRes.timedOut || pasteRes.interrupted || pasteRes.code !== 0) {
-      return {
-        exitCode: 2,
-        payload: {
-          status: "unconfirmed",
-          pane_id: parsed.pane,
-          harness,
-          title,
-          message: "Bracketed paste did not complete cleanly; inspect the pane before resending",
-        },
-      };
-    }
-
-    const delayMs = parseDelayMs(process.env.WEZTERM_SUBMIT_DELAY_MS, 150);
-    await sleep(delayMs);
-    if (signalController.aborted) {
-      return {
-        exitCode: 2,
-        payload: {
-          status: "unconfirmed",
-          pane_id: parsed.pane,
-          harness,
-          title,
-          message: "Interrupted after paste before submitting Enter; inspect the pane before resending",
-        },
-      };
-    }
-
-    const enterRes = await spawnCommand(
-      binary,
-      ["cli", "send-text", "--no-paste", "--pane-id", parsed.pane],
-      {
-        env: wezEnv,
-        stdin: Buffer.from("\r", "utf8"),
-        timeoutMs: 10000,
-        signalController,
-      },
-    );
-    if (!enterRes.launched || enterRes.error || enterRes.timedOut || enterRes.interrupted || enterRes.code !== 0) {
-      return {
-        exitCode: 2,
-        payload: {
-          status: "unconfirmed",
-          pane_id: parsed.pane,
-          harness,
-          title,
-          message: "Enter key submission failed after paste; inspect the pane before resending",
-        },
-      };
-    }
-
-    await sleep(Math.min(delayMs, 100));
-    const afterRes = await spawnCommand(binary, ["cli", "get-text", "--pane-id", parsed.pane], {
-      env: wezEnv,
-      timeoutMs: 8000,
-      signalController,
-    });
-    if (!afterRes.launched || afterRes.error || afterRes.timedOut || afterRes.interrupted || afterRes.code !== 0) {
-      return {
-        exitCode: 2,
-        payload: {
-          status: "unconfirmed",
-          pane_id: parsed.pane,
-          harness,
-          title,
-          message: "Submitted input but read-back verification failed; inspect the pane before resending",
-        },
-      };
-    }
-
-    const afterState = classifyScreenTail(afterRes.stdout);
-    if (afterState === "prompt_blocked") {
-      return {
-        exitCode: 2,
-        payload: {
-          status: "unconfirmed",
-          reason: "prompt_blocked_after_send",
-          pane_id: parsed.pane,
-          harness,
-          title,
-          message: "A blocking prompt appeared after submission; inspect the pane before resending",
-        },
-      };
-    }
-    if (afterState === "refused_shell_active") {
-      return {
-        exitCode: 2,
-        payload: {
-          status: "unconfirmed",
-          reason: "shell_active_after_send",
-          pane_id: parsed.pane,
-          harness,
-          title,
-          message: "A shell prompt appeared after submission; inspect the pane before resending",
-        },
-      };
-    }
-    if (afterRes.stdout === beforeRes.stdout) {
-      return {
-        exitCode: 2,
-        payload: {
-          status: "unconfirmed",
-          reason: "screen_unchanged",
-          pane_id: parsed.pane,
-          harness,
-          title,
-          message: "Pane screen did not change on read-back; inspect the pane before resending",
-        },
-      };
-    }
-
-    return {
-      exitCode: 0,
-      payload: {
-        status: "submitted",
-        pane_id: parsed.pane,
-        harness,
-        title,
-        message: "Submitted via WezTerm terminal fallback; model consumption is not confirmed",
-      },
-    };
   } finally {
     process.off("SIGINT", onSignal);
     process.off("SIGTERM", onSignal);

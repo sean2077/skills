@@ -27,4 +27,6 @@ For [queue](codex-queue.md), run its local-receiver command on B with B's explic
 
 Interpret the native route's result as usual. A dropped SSH connection or missing reply does not prove non-delivery; check the receiver before resending.
 
+**Latency tip (Linux/macOS clients only):** for multi-turn SSH messaging, enabling `ControlMaster auto` + `ControlPersist 600` on that host alias in `~/.ssh/config.local` reuses one TCP/TLS handshake across turns (~250–600 ms saved per call). Do not add `ControlMaster` on Windows OpenSSH (unsupported).
+
 Transport references: [OpenSSH `ssh(1)`](https://man.openbsd.org/ssh.1), [Windows SSH shell configuration](https://learn.microsoft.com/en-us/windows-server/administration/openssh/openssh-server-configuration#configuring-the-default-shell-for-openssh-in-windows).
