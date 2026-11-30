@@ -17,11 +17,14 @@ If a handoff directory helps, keep one per campaign and add files only as needed
 
 ## Messaging
 
-- Use the host's built-in cross-session messaging by session name. Messages arrive between tool calls; they do not interrupt a running tool.
-- Confirm receipt of the first message to a YOLO executor. Claude Code can hold a non-YOLO planner's message for approval when no `crossSessionInbound` rule applies; resolve that specific prompt within existing authorization instead of treating send success as delivery. See [cross-session permission behavior](https://code.claude.com/docs/en/permission-modes#skip-all-checks-with-bypasspermissions-mode).
+Keep tab lifecycle in `agent-executors` and delegate ongoing cross-session messaging to the host's built-in sender or `agent-messaging`:
+
+- Prefer the host's built-in cross-session messaging (`SendMessage` in Claude Code, `send_message` in Antigravity) when it reaches the intended peer. Messages arrive between tool calls; they do not interrupt a running tool.
+- Across harnesses (for example an `agy` planner messaging a `claude-ds` executor, or when built-in messaging cannot reach a session), use the `agent-messaging` skill's `send-pane.mjs`: it discovers live peers from the shared pane registry (`--list`), probes readiness (`--check`), routes via native IPC first (Claude Code inbox / Antigravity `agentapi`), and falls back to guarded WezTerm terminal input only when `--fallback-terminal` is passed after a pre-submission failure (never after `unconfirmed`).
+- Cold-start first-task delivery before the executor registers in the pane registry can use `agent-messaging`'s `send-wezterm.mjs` (see [WezTerm tabs](wezterm-tabs.md#deliver-the-first-task)).
+- Confirm receipt of the first message to a YOLO Claude executor. Claude Code can hold a non-YOLO planner's message for approval when no `crossSessionInbound` rule applies; resolve that specific prompt within existing authorization instead of treating send success as delivery. See [cross-session permission behavior](https://code.claude.com/docs/en/permission-modes#skip-all-checks-with-bypasspermissions-mode).
 - Send one line per stage only when there is something to report; do not turn every action into a status message.
-- The executor must know the planner's session name. If the name is not available, have it list peers or report through the user.
-- Fall back to the `agent-messaging` skill only when built-in delivery cannot reach the session. It documents the Claude Code inbox sender and the Codex routes.
+- Give the executor the planner's session name, pane ID, or conversation identity so it knows where to report back (or have it run `send-pane.mjs --list` / report through the user).
 
 ## Review
 
