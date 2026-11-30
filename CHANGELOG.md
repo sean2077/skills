@@ -12,12 +12,14 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Add cross-platform pane registry helpers (`pane-registry.mjs`), a unified native-first pane router (`send-pane.mjs`), a guarded WezTerm terminal fallback sender (`send-wezterm.mjs`), and `send-agy.mjs --check` / optional pre-send `ConversationService/GetConversation` run-state probing to `agent-messaging` (plus `references/wezterm.md`). Register offline tests for WezTerm fallback guardrails, pane routing, and Antigravity state probing in validation CI.
 - Add a read-only `steer-codex.mjs --check` to identify reachable, active or idle Codex threads, and document how to handle already queued Desktop messages and use a shared local App Server for time-sensitive messages.
 - Support Google Antigravity CLI (`agy`) receivers in `agent-messaging` with a native `agentapi send-message` sender, explicit receiver credentials, exact UTF-8 input, self-target protection and bounded single submission. Document SSH delivery, native argument limits and uncertain results without promising queue/steer semantics or resuming another process.
 - Add `agent-executors` for planner/reviewer sessions that delegate execution to a user-visible, interactive `claude-ds` WezTerm tab; cover tab creation, task handoff, built-in cross-session messaging, and the limits of closing or resuming an executor.
 
 ### Changed
 
+- Clarify the `agent-executors` / `agent-messaging` boundary (delegating ongoing messaging to built-in peer tools or `send-pane.mjs` and cold-start handoffs to `send-wezterm.mjs`), update `WEZTERM_*` recovery to cross-platform registry-first lookup with Linux/macOS/Windows fallbacks, and cover `agy` planners and optional `agy` executors with `CLAUDE*`/`ANTIGRAVITY_*` stripping across POSIX `sh` and PowerShell `pwsh`.
 - Send ordinary messages to Codex with `steer-codex.mjs --auto`. Steer or start a turn on a reachable App Server, then use native queue fallback when the live route fails before submission. Report queued separately from live acceptance, and keep `--no-queue` for live-only requests.
 - Remove the repository's Claude Code `Stop`/`StopFailure` and Codex `Stop` hooks that ran `pairroom relay hook`; sessions in this checkout no longer require or invoke PairRoom. The managed worktree-guard and authority-budget hooks are unchanged.
 - Default new `agent-executors` sessions to YOLO with `--dangerously-skip-permissions` to reduce routine permission stalls; keep explicit narrower modes, verify the effective mode before task delivery, and surface startup or host-policy blockers without changing shared settings.

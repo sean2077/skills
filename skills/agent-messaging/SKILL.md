@@ -1,6 +1,6 @@
 ---
 name: agent-messaging
-description: "Message existing Claude Code, Codex CLI/Desktop or Google Antigravity (agy) sessions locally or over SSH when built-in messaging cannot reach the target with the intended effect. Covers CC inbox, Codex steer/queue/start/interrupt and agy native submission; no SDK/cloud API."
+description: "Message existing Claude Code, Codex CLI/Desktop or Google Antigravity (agy) sessions locally or over SSH when built-in messaging cannot reach the target. Covers CC inbox, Codex steer/queue/start/interrupt, agy native submission, pane routing and guarded WezTerm fallback; no SDK/cloud API."
 ---
 
 # Agent messaging
@@ -13,14 +13,17 @@ Use `command codex` for direct Codex CLI commands in Bash or Zsh to bypass alias
 
 For other receivers, prefer your host's built-in messaging when it reaches the target with the intended effect, including same-product sessions/subagents. Message text, replies and workflow remain caller-owned.
 
-| Receiver | Native route | Effect | Details |
+When target sessions register in the shared pane registry, use [`send-pane.mjs`](references/wezterm.md#unified-pane-router) to list peers (`--list`), probe state (`--check`), and route natively first by `--pane`, `--name`, or `--session`, falling back to guarded WezTerm input only with `--fallback-terminal` after a pre-submission failure.
+
+| Receiver | Route | Effect | Details |
 |---|---|---|---|
 | Codex | App Server `turn/start` | Send now. Start when idle or steer the active turn when busy. | [Automatic sender](references/codex-steer.md#send) |
 | Codex | App Server `turn/steer` | Add input to the active turn, guarded by its turn ID. | [Steer sender](references/codex-steer.md) |
 | Codex | `codex queue` | Queue input. A loaded idle target can start it promptly. | [Queue](references/codex-queue.md) |
 | Codex | App Server `turn/interrupt` | Cancel current work; this operation carries no message. | [Codex](references/codex.md#interrupt) |
 | Claude Code | Native inbox socket / named pipe | Submit to the running CC process. | [Inbox sender](references/claude-code.md) |
-| Antigravity (`agy`) | Native `agentapi send-message` | Submit to an existing conversation; busy handling is receiver/version-dependent. | [Antigravity sender](references/antigravity.md) |
+| Antigravity (`agy`) | Native `agentapi send-message` / `GetConversation` | Probe run state (`--check`) or submit to an existing conversation; busy handling is receiver/version-dependent. | [Antigravity sender](references/antigravity.md) |
+| Registered pane / WezTerm | `send-pane.mjs` / `send-wezterm.mjs` | Native-first routing from the shared pane registry, with opt-in guarded WezTerm terminal fallback. | [WezTerm & pane routing](references/wezterm.md) |
 
 When a message from another session is stuck in Codex Desktop's queue, [handle the existing item, then check the live route for future messages](references/codex-steer.md#desktop-message-stays-queued).
 

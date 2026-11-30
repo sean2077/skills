@@ -1,6 +1,6 @@
 # Message native Antigravity (agy)
 
-Read for Google Antigravity CLI (`agy`) receivers. When Antigravity's built-in `send_message` reaches the intended peer, prefer it. From another harness, use the receiver's live language server through the native `agy agentapi send-message` command.
+Read for Google Antigravity CLI (`agy`) receivers. When Antigravity's built-in `send_message` reaches the intended peer, prefer it. From another harness, use the receiver's live language server through the native `agy agentapi send-message` command, or route by pane/session through [`send-pane.mjs`](wezterm.md#unified-pane-router) when the target is in the shared pane registry.
 
 ## Target
 
@@ -18,6 +18,24 @@ Confirm the conversation belongs to that live server. A saved conversation ID al
 
 Keep the token in an authorized environment/secret channel, out of chat and command arguments. The `TARGET_AGY_*` variables belong to this sender, not Antigravity configuration. Run beside the receiver's local server, including through [SSH](ssh.md) for another device; host/container and Windows/WSL loopback addresses are not interchangeable.
 
+## Check run state
+
+Probe the receiver's conversation metadata and live run state without sending a message:
+
+```bash
+node "$SKILL_DIR/scripts/send-agy.mjs" --check
+```
+
+`--check` sends a bounded `POST` to `http://$TARGET_AGY_LS_ADDRESS/product.v1.ConversationService/GetConversation` with `Content-Type: application/json`, `Connect-Protocol-Version: 1`, and `x-antigravity-csrf-token: $TARGET_AGY_CSRF_TOKEN`. It prints compact JSON `{ status, runState, conversationId, title, summary }`:
+
+| JSON `status` | Exit | Meaning |
+|---|---|---|
+| `idle` | 0 | `RUN_STATE_IDLE`: conversation is idle on the live language server. |
+| `running` | 0 | `RUN_STATE_RUNNING`: conversation is currently executing a turn. |
+| `cancelling` | 0 | `RUN_STATE_CANCELLING`: conversation is cancelling an active turn. |
+| `unknown` | 0 | Server responded, but `runState` was absent or unrecognized. |
+| `unreachable` | 1 | Language server could not be reached, timed out, or rejected `GetConversation`. |
+
 ## Send
 
 `SKILL_DIR` is this skill's installed directory. Pass an existing UTF-8 file directly:
@@ -34,20 +52,22 @@ printf '%s' 'Message text' | node "$SKILL_DIR/scripts/send-agy.mjs" -
 
 With no argument, use exported `MESSAGE`. A file or stdin takes precedence; BOM, CRLF/LF and trailing newlines are preserved. Invalid file/stdin UTF-8 and NUL text fail before launching the native client. Use file/stdin for exact input because the host may already have replaced invalid bytes in environment variables.
 
+Before launching `agy`, the sender performs a bounded optional `GetConversation` probe. When supported, the success JSON includes the observed `runState`; when unsupported or unreachable (for example an older server), it fails open and still invokes native `agy`.
+
 The sender invokes `agy agentapi send-message -- CONVERSATION_ID CONTENT` once, with a separate argument for the full text and no shell. It maps the receiver's address/token into the child environment and removes inherited conversation/project/trajectory identity and source-step metadata so another server's context is not reused. Include a sender identity or return address in the message when needed.
 
-Use `AGY_BIN` for a native executable at a non-default path; on Windows the default is `agy.exe`. `.cmd`/`.bat` wrappers are rejected. The native command takes content as an argument, so OS argument-size limits apply even when this sender reads a file: Linux caps one argument at 128 KiB, and Windows caps the whole command line at 32,767 characters. An oversized message fails to launch and reports `not_sent`; the sender does not split or truncate messages. Native output echoes content and is suppressed by the sender; content is still present in the short-lived client's process arguments. Tokens remain environment-only.
+Use `AGY_BIN` for a native executable at a non-default path; on Windows the default is `agy.exe`. `.cmd`/`.bat` wrappers are rejected. The native command takes content as an argument, so OS argument-size limits apply even when this sender reads a file: Linux caps one argument at 128 KiB, and Windows caps the whole command line at 32,767 characters. For large briefs or logs (>2 KiB), write a durable file and send a short file-pointer message instead of inlining the full text. An oversized message fails to launch and reports `not_sent`; the sender does not split or truncate messages. Native output echoes content and is suppressed by the sender; content is still present in the short-lived client's process arguments. Tokens remain environment-only.
 
 ## Result and delivery
 
 | JSON `status` | Exit | Meaning |
 |---|---|---|
-| `submitted` | 0 | The native client reported success; model reading/handling is not confirmed. |
+| `submitted` | 0 | The native client reported success (includes `runState` when pre-send probe succeeded); model reading/handling is not confirmed. |
 | `not_sent` | 1 | Input/target validation or client launch failed before native submission. |
 | `unconfirmed` | 2 | The launched client failed, was interrupted, or exceeded 10 seconds; delivery may have occurred. |
 
 Success goes to stdout; failures go to stderr. Timeout or a handled interrupt/termination stops the short-lived sending client and waits for it to exit before reporting `unconfirmed`. This cannot retract a message already submitted. There is no automatic retry. After `unconfirmed`, inspect the receiver before deciding whether to resend.
 
-This route submits to an existing conversation. It does not select Codex-style steer/queue/start/interrupt semantics, and TUI queue settings are not a verified `agentapi` contract. If exact busy behavior is required, verify that receiver/version or report that the requested effect is unavailable. Native permissions remain receiver-owned.
+This route submits to an existing conversation. It does not select Codex-style steer/queue/start/interrupt semantics, and TUI queue settings are not a verified `agentapi` contract. If exact busy behavior is required, check `--check` (`runState`) and verify that receiver/version or report that the requested effect is unavailable. Native permissions remain receiver-owned.
 
 Do not substitute `agy -p --conversation ID`, `agy --continue`, a newly launched ACP server, or a new conversation: those do not establish delivery to the original live process. [Sources and verification limits](sources.md#antigravity-agy) distinguish native-client fixtures from live model consumption.

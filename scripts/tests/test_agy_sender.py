@@ -10,7 +10,10 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -278,6 +281,168 @@ class AgySenderTests(unittest.TestCase):
         self.assertIn("Usage:", result.stdout)
         self.assertEqual([], self.calls())
         self.assert_not_launched(self.run_sender("one", "two"))
+
+    def start_http_fixture(self, responder):
+        requests = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                raw_body = self.rfile.read(length).decode("utf-8") if length else ""
+                record = {
+                    "path": self.path,
+                    "content_type": self.headers.get("Content-Type"),
+                    "connect_version": self.headers.get("Connect-Protocol-Version"),
+                    "csrf": self.headers.get("x-antigravity-csrf-token"),
+                    "body": json.loads(raw_body) if raw_body else None,
+                }
+                requests.append(record)
+                status, payload, delay = responder(record)
+                if delay:
+                    time.sleep(delay)
+                data = payload.encode("utf-8") if isinstance(payload, str) else json.dumps(payload).encode("utf-8")
+                try:
+                    self.send_response(status)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                except OSError:
+                    pass
+
+            def log_message(self, format, *args):
+                return
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        def cleanup():
+            server.shutdown()
+            server.server_close()
+            thread.join(3)
+
+        self.addCleanup(cleanup)
+        host, port = server.server_address
+        return f"{host}:{port}", requests
+
+    def test_check_reports_run_states_and_verifies_headers(self):
+        cases = [
+            ("RUN_STATE_IDLE", "idle"),
+            ("RUN_STATE_RUNNING", "running"),
+            ("RUN_STATE_CANCELLING", "cancelling"),
+            ("RUN_STATE_UNSPECIFIED", "unknown"),
+        ]
+        for raw_state, expected_status in cases:
+            with self.subTest(run_state=raw_state):
+                addr, reqs = self.start_http_fixture(lambda _req, st=raw_state: (
+                    200,
+                    {
+                        "id": CONVERSATION,
+                        "annotations": {"title": "Planner tab"},
+                        "state": {"runState": st, "summary": "Reviewing changes"},
+                    },
+                    0,
+                ))
+                env = self.env.copy()
+                env["TARGET_AGY_LS_ADDRESS"] = addr
+                result = self.run_sender("--check", env=env)
+                self.assertEqual(0, result.returncode, result.stderr)
+                self.assertEqual("", result.stderr)
+                data = json.loads(result.stdout)
+                self.assertEqual(expected_status, data["status"])
+                self.assertEqual(raw_state, data["runState"])
+                self.assertEqual(CONVERSATION, data["conversationId"])
+                self.assertEqual("Planner tab", data["title"])
+                self.assertEqual("Reviewing changes", data["summary"])
+                self.assertNotIn(TOKEN, result.stdout)
+                self.assertEqual([], self.calls())
+                self.assertEqual(1, len(reqs))
+                self.assertEqual("/product.v1.ConversationService/GetConversation", reqs[0]["path"])
+                self.assertEqual("application/json", reqs[0]["content_type"])
+                self.assertEqual("1", reqs[0]["connect_version"])
+                self.assertEqual(TOKEN, reqs[0]["csrf"])
+                self.assertEqual({"conversationId": CONVERSATION}, reqs[0]["body"])
+
+    def test_check_supports_wrapped_envelope_and_redacts_echoed_token(self):
+        addr, _ = self.start_http_fixture(lambda _req: (
+            200,
+            {
+                "conversation": {
+                    "id": CONVERSATION,
+                    "annotations": {"title": f"leaked {TOKEN} title"},
+                    "state": {"runState": "RUN_STATE_IDLE", "summary": f"sum {TOKEN}"},
+                }
+            },
+            0,
+        ))
+        env = self.env.copy()
+        env["TARGET_AGY_LS_ADDRESS"] = addr
+        result = self.run_sender("--check", env=env)
+        self.assertEqual(0, result.returncode, result.stderr)
+        data = json.loads(result.stdout)
+        self.assertEqual("idle", data["status"])
+        self.assertNotIn(TOKEN, result.stdout)
+        self.assertIn("[redacted]", data["title"])
+        self.assertIn("[redacted]", data["summary"])
+
+    def test_check_unreachable_errors_and_timeout(self):
+        # Closed port
+        result = self.run_sender("--check")
+        self.assert_status(result, "unreachable", 1)
+        self.assertEqual([], self.calls())
+
+        # HTTP 500
+        addr_err, _ = self.start_http_fixture(lambda _req: (500, {"error": TOKEN}, 0))
+        env = self.env.copy()
+        env["TARGET_AGY_LS_ADDRESS"] = addr_err
+        self.assert_status(self.run_sender("--check", env=env), "unreachable", 1)
+
+        # Malformed JSON
+        addr_bad, _ = self.start_http_fixture(lambda _req: (200, "not-json", 0))
+        env["TARGET_AGY_LS_ADDRESS"] = addr_bad
+        self.assert_status(self.run_sender("--check", env=env), "unreachable", 1)
+
+        # Bounded timeout
+        addr_slow, _ = self.start_http_fixture(lambda _req: (200, {"state": {"runState": "RUN_STATE_IDLE"}}, 0.8))
+        env["TARGET_AGY_LS_ADDRESS"] = addr_slow
+        env["AGY_PROBE_TIMEOUT_MS"] = "120"
+        self.assert_status(self.run_sender("--check", env=env), "unreachable", 1)
+
+    def test_check_validates_target_self_and_extra_args(self):
+        self.assert_not_launched(self.run_sender("--check", "extra"))
+        env = self.env.copy()
+        env["ANTIGRAVITY_CONVERSATION_ID"] = CONVERSATION
+        self.assert_not_launched(self.run_sender("--check", env=env))
+        del env["TARGET_AGY_CSRF_TOKEN"]
+        self.assert_not_launched(self.run_sender("--check", env=env))
+
+    def test_send_includes_probed_run_state_and_fails_open_on_unsupported_server(self):
+        addr_ok, reqs_ok = self.start_http_fixture(lambda _req: (
+            200,
+            {"id": CONVERSATION, "state": {"runState": "RUN_STATE_RUNNING"}},
+            0,
+        ))
+        env = self.env.copy()
+        env["TARGET_AGY_LS_ADDRESS"] = addr_ok
+        env["MESSAGE"] = TEXT
+        result = self.run_sender(env=env)
+        self.assert_status(result, "submitted", 0)
+        self.assertEqual("RUN_STATE_RUNNING", json.loads(result.stdout)["runState"])
+        self.assertEqual(1, len(reqs_ok))
+        calls = self.calls()
+        self.assertEqual(1, len(calls))
+        self.assertEqual(addr_ok, calls[0]["address"])
+        self.assertEqual(["send-message", "--", CONVERSATION, TEXT], calls[0]["argv"])
+
+        # Server returning 501 Not Implemented fails open to normal send
+        self.capture.unlink(missing_ok=True)
+        addr_old, _ = self.start_http_fixture(lambda _req: (501, {"code": "unimplemented"}, 0))
+        env["TARGET_AGY_LS_ADDRESS"] = addr_old
+        result_old = self.run_sender(env=env)
+        self.assert_status(result_old, "submitted", 0)
+        self.assertNotIn("runState", json.loads(result_old.stdout))
+        self.assertEqual(1, len(self.calls()))
 
 
 if __name__ == "__main__":

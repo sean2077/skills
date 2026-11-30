@@ -119,6 +119,8 @@ jobs:
           python scripts/tests/test_claude_inbox.py
           python scripts/tests/test_codex_steer.py
           python scripts/tests/test_agy_sender.py
+          python scripts/tests/test_wezterm_sender.py
+          python scripts/tests/test_pane_routing.py
 
       - name: Check agent-scaffold invariants
         if: ${{ !cancelled() }}
