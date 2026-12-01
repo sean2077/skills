@@ -1,11 +1,17 @@
 ---
 name: agent-executors
-description: "Use when this session plans and reviews while execution belongs in a separate, user-visible claude-ds (or optional agy) session; spawn and coordinate interactive WezTerm executor tabs, hand off task files, and delegate ongoing messaging. Not for invisible subagents, background jobs, or screen/tmux sessions."
+description: "Use when explicitly requested or for multi-turn, cross-harness, or user-visible execution in a WezTerm claude-ds/agy tab while this session plans and reviews. Prefer native subagents for short or disposable tasks; once chosen, never substitute subagents, background jobs, or screen/tmux."
 ---
 
 # Agent executors
 
-Use when this session (Claude Code, `agy`, or Codex) plans/reviews while execution runs in a user-visible WezTerm tab (`claude-ds` default, or optional `agy`). Never substitute subagents, background jobs, or `screen`/`tmux`.
+Spawn a separate, user-visible WezTerm tab (`claude-ds` default, or optional `agy`) while this session (Claude Code, `agy`, or Codex) plans and reviews.
+
+## When to use
+
+- **Prefer native subagents** for short, disposable, read-only, or single-turn tasks that do not need live user visibility, interactive takeover, or a different harness.
+- **Use an executor tab** only when the user explicitly requests one, or when the work is a well-scoped multi-turn track (e.g., an independent worktree/feature), requires cross-harness delegation (e.g., `agy` planning + `claude-ds` implementing), or needs a live terminal the user can watch and steer.
+- **Once chosen, do not downgrade:** when this skill is selected, open a real interactive WezTerm tab — never silently substitute subagents, background jobs, or `screen`/`tmux`.
 
 - **Planner/reviewer** (this session): scope, write briefs, decide, verify independently. Do not implement or mutate devices.
 - **Executor**: interactive WezTerm tab that reads the brief, implements, tests, and reports.
