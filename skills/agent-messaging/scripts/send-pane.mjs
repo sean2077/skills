@@ -235,14 +235,8 @@ function buildCompactSummary(text) {
 }
 
 function writeSpillFileAtomic(dir, content, platform = process.platform) {
+  // Only set permissions on newly created directories; --spill-dir may be shared.
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  if (platform !== "win32") {
-    try {
-      chmodSync(dir, 0o700);
-    } catch {
-      // Best-effort mode hardening.
-    }
-  }
   const filename = `msg-${Date.now()}-${crypto.randomBytes(4).toString("hex")}.md`;
   const targetPath = path.resolve(dir, filename);
   const tmpPath = path.resolve(dir, `.tmp.${process.pid}.${crypto.randomBytes(6).toString("hex")}`);

@@ -850,6 +850,21 @@ class SendPaneRouterTests(unittest.TestCase):
         self.assertIn("Line 5:", delivered)
         self.assertNotIn("Line 6:", delivered)
 
+        # Reusing a caller-owned spill directory must not change its permissions.
+        if os.name != "nt":
+            self.assertEqual(0o700, spill_dir.stat().st_mode & 0o777)
+            spill_dir.chmod(0o750)
+            res_existing = self.run_router(
+                "--name", "peer-agy", "--auto-file-pointer",
+                "--spill-bytes", "200", "--spill-dir", str(spill_dir),
+                "-", text=long_text,
+            )
+            self.assertEqual(0, res_existing.returncode, res_existing.stderr)
+            self.assertEqual(0o750, spill_dir.stat().st_mode & 0o777)
+            existing_spill = Path(json.loads(res_existing.stdout)["spilled_to"])
+            self.assertEqual(0o600, existing_spill.stat().st_mode & 0o777)
+            self.assertEqual(long_text, existing_spill.read_text(encoding="utf-8"))
+
         # Short message <= 200 bytes -> stays inline, no new spill file
         before_count = len(list(spill_dir.iterdir()))
         res_short = self.run_router(
@@ -871,7 +886,8 @@ class SendPaneRouterTests(unittest.TestCase):
         )
         self.assertEqual(0, res_ptr.returncode, res_ptr.stderr)
         ptr_delivered = self.agy_calls()[-1]["argv"][-1]
-        self.assertIn(str(report.resolve()), ptr_delivered)
+        # Node path.resolve normalizes without dereferencing symlinks or DOS aliases.
+        self.assertIn(os.path.abspath(report), ptr_delivered)
         self.assertIn("Summary: All 12 checks passed", ptr_delivered)
         self.assertNotIn("SECRET BODY NOT INLINED", ptr_delivered)
 
@@ -907,7 +923,7 @@ class SendPaneRouterTests(unittest.TestCase):
         self.assertEqual("2", cb_data["target"]["pane"])
         self.assertEqual(self.socket, cb_data["target"]["socket"])
         self.assertEqual("exec-cc (pane 20)", cb_data["sender_label"])
-        self.assertEqual(str(result_file.resolve()), cb_data["result_file"])
+        self.assertEqual(os.path.abspath(result_file), cb_data["result_file"])
         self.assertFalse(cb_data["fallback_terminal"])
 
         # Pre-send failure cleans up callback file
