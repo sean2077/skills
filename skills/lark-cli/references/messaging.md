@@ -100,6 +100,18 @@ lark-cli im +messages-send --chat-id "oc_xxx" --text "Hello" \
   --idempotency-key "<stable-key>" --as user
 ```
 
+## Deliver a file
+
+Use a standalone file message when the user asks to deliver a ZIP, document, log, or other downloadable file. Send any requested explanation in a separate text or Markdown message. For a direct message:
+
+```bash
+lark-cli im +messages-send --user-id "ou_xxx" --file ./handoff.zip --as user
+```
+
+Use a rich-text `--markdown` + `--attachment` send only when the user specifically needs the file embedded in a single rich-text message. In Feishu, the server can store and serve the `post.files` resource while the recipient's client omits the attachment. `+messages-mget` prints a `<file .../>` marker for both message types. The marker is generated from API data and cannot establish client visibility. [Attachment converter in lark-cli](https://github.com/larksuite/cli/pull/2515/files)
+
+For an important file handoff or a report of a missing attachment, read back the exact message ID and verify `msg_type=file` and the expected filename. When file integrity matters or the recipient reports a delivery problem, download the file from that message with `im +messages-resources-download` using the same identity and compare it with the source. An API download verifies the file on that message. Recipient UI visibility requires separate evidence.
+
 ## Reply directly
 
 ```bash
