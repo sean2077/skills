@@ -528,19 +528,36 @@ class SpawnExecutorTests(unittest.TestCase):
     def test_per_harness_binary_fallback_and_explicit_wrapper(self):
         result = self.eval_spawner("""
         const env = {CLAUDE_BIN: "/custom dir/claude", AGY_BIN: "agy-work"};
+        const blankEnv = {CLAUDE_BIN: "   ", AGY_BIN: "  "};
         const targets = ["claude", "agy"].flatMap(harness =>
           [null, ["my-wrapper"]].map(commandArgv =>
             sp.buildCleanLaunchArgv({harness, env, commandArgv, platform: "linux"}).slice(4)
           )
         );
-        console.log(JSON.stringify(targets));
+        const blankFallback = ["claude", "agy"].map(harness =>
+          sp.buildCleanLaunchArgv({harness, env: blankEnv, platform: "linux"}).slice(4)
+        );
+        const invalidErrors = [[], [""], ["  "], [123]].map(commandArgv => {
+          try {
+            sp.buildCleanLaunchArgv({commandArgv, platform: "linux"});
+            return null;
+          } catch (err) {
+            return err.message;
+          }
+        });
+        console.log(JSON.stringify({targets, blankFallback, invalidErrors}));
         """)
         claude_flags = ["--dangerously-skip-permissions", "--effort", "max"]
         agy_flags = ["--dangerously-skip-permissions"]
         self.assertEqual([
             ["/custom dir/claude", *claude_flags], ["my-wrapper", *claude_flags],
             ["agy-work", *agy_flags], ["my-wrapper", *agy_flags],
-        ], result)
+        ], result["targets"])
+        self.assertEqual([
+            ["claude", *claude_flags],
+            ["agy", *agy_flags],
+        ], result["blankFallback"])
+        self.assertEqual(["Expected an executor program after --"] * 4, result["invalidErrors"])
 
     def test_validation_rejects_bad_args_and_cmd_wrappers_before_spawn(self):
         # Missing required flags

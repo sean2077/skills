@@ -134,13 +134,13 @@ export function buildCleanLaunchArgv({
     throw new Error(`Unsupported permission mode: ${permissionMode}`);
   }
 
-  if (commandArgv !== null && (!Array.isArray(commandArgv) || !commandArgv[0]?.trim())) {
+  if (commandArgv !== null && (!Array.isArray(commandArgv) || typeof commandArgv[0] !== "string" || !commandArgv[0].trim())) {
     throw new Error("Expected an executor program after --");
   }
-  const defaultBin = harness === "claude"
-    ? claudeBin || env?.CLAUDE_BIN || "claude"
-    : agyBin || env?.AGY_BIN || (platform === "win32" ? "agy.exe" : "agy");
-  const targetArgv = commandArgv === null ? [defaultBin] : [...commandArgv];
+  const envBin = harness === "claude" ? env?.CLAUDE_BIN : env?.AGY_BIN;
+  const fallbackBin = harness === "claude" ? "claude" : (platform === "win32" ? "agy.exe" : "agy");
+  const defaultBin = (harness === "claude" ? claudeBin : agyBin) || (typeof envBin === "string" && envBin.trim() ? envBin : fallbackBin);
+  const targetArgv = commandArgv === null ? [defaultBin] : commandArgv.map(String);
   if (harness === "claude") {
     const settingsPath = expandProfilePath(profile ?? "default", homeDir, platform);
     if (settingsPath) {
@@ -279,8 +279,11 @@ export function parseArgs(argv) {
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "--") {
+      if (help) break;
       commandArgv = argv.slice(i + 1);
-      if (!commandArgv[0]?.trim()) return { error: "Expected an executor program after --" };
+      if (typeof commandArgv[0] !== "string" || !commandArgv[0].trim()) {
+        return { error: "Expected an executor program after --" };
+      }
       break;
     } else if (arg === "--help" || arg === "-h") {
       help = true;
@@ -706,19 +709,28 @@ async function runCli() {
     const plannerWindowId = String(plannerInfo.window_id);
 
     // Step 2: Build clean-environment launch argv.
-    const launchArgv = buildCleanLaunchArgv({
-      harness: opts.harness,
-      profile: opts.profile,
-      commandArgv: opts.commandArgv,
-      effort: opts.effort,
-      model: opts.model,
-      permissionMode: opts.permissionMode,
-      name: opts.name,
-      keepShell: opts.keepShell,
-      platform: process.platform,
-      homeDir: os.homedir(),
-      env: process.env,
-    });
+    let launchArgv;
+    try {
+      launchArgv = buildCleanLaunchArgv({
+        harness: opts.harness,
+        profile: opts.profile,
+        commandArgv: opts.commandArgv,
+        effort: opts.effort,
+        model: opts.model,
+        permissionMode: opts.permissionMode,
+        name: opts.name,
+        keepShell: opts.keepShell,
+        platform: process.platform,
+        homeDir: os.homedir(),
+        env: process.env,
+      });
+    } catch (err) {
+      return {
+        exitCode: 1,
+        payload: { status: "error", message: err?.message || "Invalid launch arguments" },
+        opts,
+      };
+    }
 
     // Step 3: Spawn executor tab in the same window.
     const startedAt = Date.now();

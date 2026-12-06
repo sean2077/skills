@@ -29,8 +29,8 @@ node "$SKILL_DIR/scripts/spawn-executor.mjs" \
   --task-file "/abs/path/to/T1-TASK.md" --reply-to-self --result-file "/abs/path/to/T1-RESULT.md"
 ```
 
-- With no launch preference, use the command above. Claude uses its local configuration. For “open an executor with my `claude-work` command,” append `-- claude-work` if it is an executable. For a profile name alone, resolve it from the user's local instructions or known manager. Ask for the launch command only if the mapping is still unclear. Keep the task text in `--task` or `--task-file`.
-- When the user supplies launcher arguments directly, preserve their order and argument boundaries. Put launcher options before `--`, including `--harness agy` for Antigravity, `--profile <path>` for a Claude settings file, or `--profile deepseek` for the former default. See [local launch commands](references/wezterm-tabs.md#local-launch-commands) for profile managers, aliases and persistent defaults.
+- With no launch preference, use the command above. Claude uses its local configuration. For "open an executor with my `claude-work` command," append `-- claude-work` if it is an executable. For a profile name alone, resolve it from the user's local instructions or known manager. Ask for the launch command only if the mapping is still unclear. Keep the task text in `--task` or `--task-file`.
+- When the user supplies a launch command directly, preserve its argument order and boundaries. Put launcher options before `--` (`--harness agy`, `--profile default|deepseek|<path>`, `--effort <level>`, `--model <id>`, `--permission-mode <mode>`, `--task "<brief>"` or `-`, `--keep-shell`, `--quiet`) so trailing launcher defaults do not override them. See [local launch commands](references/wezterm-tabs.md#local-launch-commands) for profile managers, aliases, and persistent defaults.
 - Report `pane_id`, `tab_id`, harness, and brief to the user. Manual steps, OS fallbacks, and startup-dialog recovery live in [WezTerm tabs](references/wezterm-tabs.md).
 
 ## Coordinate & boundaries
