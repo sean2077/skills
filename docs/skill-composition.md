@@ -6,7 +6,7 @@ Use the smallest useful route. Ordinary research, requirements interviews, testi
 |---|---|---|
 | Establish, diagnose, or update the harness and selected project conventions | [agent-scaffold](../skills/agent-scaffold/SKILL.md) | Adopt existing layout and fill gaps; does not own ordinary delivery or publishing |
 | Message an existing Claude Code, Codex CLI/Desktop or Antigravity (`agy`) session from any harness | [agent-messaging](../skills/agent-messaging/SKILL.md) | Prefer built-in messaging when it reaches the target with the intended effect; agy native submission does not promise steer/queue selection; content/workflow remains caller-owned |
-| Delegate multi-turn, cross-harness, or user-visible execution to a WezTerm executor tab | [agent-executors](../skills/agent-executors/SKILL.md) | Prefer native subagents for short or disposable tasks; keep the executor in the planner's WezTerm instance and window |
+| Explicitly delegate execution to a visible WezTerm executor tab | [agent-executors](../skills/agent-executors/SKILL.md) | Explicit user invocation only (never auto-triggered; defaults to native subagents); Codex blocks implicit invocation via `agents/openai.yaml`; keep the executor in the planner's WezTerm instance and window |
 | Operate Feishu/Lark through the selected CLI | [lark-cli](../skills/lark-cli/SKILL.md) | Preserve identity, permissions, and transaction-specific authority |
 
 ## Establish conventions, then use the project
