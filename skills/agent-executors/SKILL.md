@@ -1,6 +1,6 @@
 ---
 name: agent-executors
-description: "Use when explicitly requested or for multi-turn, cross-harness, or user-visible execution in a WezTerm claude-ds/agy tab while this session plans and reviews. Prefer native subagents for short or disposable tasks; once chosen, never substitute subagents, background jobs, or screen/tmux."
+description: "Use ONLY when explicitly invoked (/agent-executors, $agent-executors) or when the user explicitly asks to open a WezTerm claude-ds/agy executor tab. Do not auto-trigger; default to native subagents. Once explicitly chosen, never substitute subagents, background jobs, or screen/tmux."
 ---
 
 # Agent executors
@@ -9,10 +9,9 @@ Spawn a separate, user-visible WezTerm tab (`claude-ds` default, or optional `ag
 
 ## When to use
 
-- **Prefer native subagents** for short, disposable, read-only, or single-turn tasks that do not need live user visibility, interactive takeover, or a different harness.
-- **Use an executor tab** only when the user explicitly requests one, or when the work is a well-scoped multi-turn track (e.g., an independent worktree/feature), requires cross-harness delegation (e.g., `agy` planning + `claude-ds` implementing), or needs a live terminal the user can watch and steer.
-- **Once chosen, do not downgrade:** when this skill is selected, open a real interactive WezTerm tab — never silently substitute subagents, background jobs, or `screen`/`tmux`.
-
+- **Explicit user invocation only:** Activate only when the user explicitly invokes `/agent-executors` / `$agent-executors` or directly asks to open a WezTerm executor tab. Never auto-trigger on ordinary, multi-turn, or cross-harness tasks — default to native subagents unless the user explicitly asks for a visible executor tab.
+- **Once explicitly chosen, do not downgrade:** Open a real interactive WezTerm tab — never silently substitute subagents, background jobs, or `screen`/`tmux`.
+- **Host-side enforcement:** Codex loads `agents/openai.yaml` (`policy.allow_implicit_invocation: false`) to block implicit matching. In Claude Code, use local `/skills` (`user-only`) or `skillOverrides` (`"user-invocable-only"`) rather than adding non-standard frontmatter.
 - **Planner/reviewer** (this session): scope, write briefs, decide, verify independently. Do not implement or mutate devices.
 - **Executor**: interactive WezTerm tab that reads the brief, implements, tests, and reports.
 
