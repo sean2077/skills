@@ -29,7 +29,7 @@ Each skill is independently installable. Its entry point owns the workflow and o
 
 | Skill | Use |
 |---|---|
-| [agent-executors](skills/agent-executors/) | Explicit-only delegation to an interactive `claude-ds` (or `agy`) WezTerm tab (`/agent-executors`, `$agent-executors`, or explicit tab request); defaults to native subagents otherwise. |
+| [agent-executors](skills/agent-executors/) | Explicitly delegate to a visible Claude Code or Antigravity WezTerm tab using your usual launch command or profile. Invoke `/agent-executors`, `$agent-executors`, or ask for an executor tab. |
 | [agent-messaging](skills/agent-messaging/) | Message existing Claude Code, Codex CLI/Desktop or Google Antigravity (`agy`) sessions from any harness when built-in messaging cannot provide the intended delivery. |
 | [agent-scaffold](skills/agent-scaffold/) | Initialize or maintain the harness and selected project conventions; preserve existing layouts and remember one-time exclusions. |
 | [lark-cli](skills/lark-cli/) | Perform selected 飞书/Feishu/Lark CLI operations with identity and side-effect safeguards. |

@@ -9,17 +9,33 @@ For routine launches, run `scripts/spawn-executor.mjs` instead of orchestrating 
 ```bash
 node "$SKILL_DIR/scripts/spawn-executor.mjs" \
   --cwd "$checkout" --title "T1 short-topic" \
-  [--harness claude|agy] [--profile deepseek|default|<settings_path>] \
+  [--harness claude|agy] [--profile default|deepseek|<settings_path>] \
   [--effort <level>] [--model <id>] [--permission-mode yolo|default|acceptEdits|plan] \
   [--name "exec-t1"] [--planner-pane <id>] [--planner-socket <sock>] \
   [--task "<brief>" | --task-file <abs_path> | -] \
   [--reply-to-self | --reply-to-pane <id>] [--result-file <abs_path>] \
-  [--ready-timeout-ms 15000] [--keep-shell] [--quiet]
+  [--ready-timeout-ms 15000] [--keep-shell] [--quiet] [-- <program> [arg...]]
 ```
 
 Locally in one process it resolves the planner's `(socket, pane_id)` via env or `pane-registry.mjs` (no `/proc`), builds clean-env argv stripping `NO_COLOR`/`CLAUDECODE`/`CLAUDE_PID`/`CLAUDE_CODE_*`/`ANTIGRAVITY_*` (POSIX `sh -c` on Unix, PowerShell `pwsh` on Windows), spawns in the same window, auto-kills on `window_id` mismatch (`misplaced`) or `Transcript saving is off` (`transcript_saving_off`), sets the tab title, polls `get-text` locally for TUI readiness (surfacing `prompt_blocked` with a short hint without dumping screens), arms a pane-keyed one-shot callback in `<registryRoot>/_callbacks/` when `--reply-to-*` is set, delivers the initial task in-process via `sendWeztermText`, and prints one compact JSON line (or 1-line summary with `--quiet`).
 
 Use the manual steps below when debugging a failed spawn, resolving an ambiguous multi-window setup, or working without Node.js.
+
+### Local launch commands
+
+Pass a program and its arguments after the first `--` to override the executable for one launch. To set a persistent default, point `CLAUDE_BIN` or `AGY_BIN` to a single executable. Otherwise the launcher uses `claude` for Claude Code and `agy` (`agy.exe` on Windows) for Antigravity.
+
+| Local setup | Arguments to add to the launcher |
+|---|---|
+| A `claude-work` executable on `PATH` | `-- claude-work` |
+| A manager whose usual invocation is `manager run work -- claude` | `-- manager run work -- claude` |
+| A Claude configuration directory on POSIX | `-- env CLAUDE_CONFIG_DIR="$HOME/.claude-work" claude` |
+| A Claude settings file | `--profile "/path/to/work settings.json"` |
+| An Antigravity wrapper | `--harness agy -- agy-work` |
+
+Each argument keeps its boundary, including a path with spaces or the manager's own `--`. The launcher appends flags for the selected harness, such as the permission mode and requested model. The wrapper or manager must forward those arguments and open the interactive CLI in the foreground. Use launcher options before `--` for flags it already manages. For Claude, omitting `--profile` or specifying `--profile default` uses its normal settings resolution. The explicit shortcut `--profile deepseek` selects `~/.claude/deepseek.json`.
+
+The launcher uses `sh` or `pwsh -NoProfile`. For a shell alias or function, pass its underlying executable and arguments, or invoke the shell that defines it. For a Bash alias in `~/.bashrc`, use `-- bash -ic 'claude-work "$@"' bash`. For a PowerShell function in your profile, a script containing `claude-work @args` can run via `-- pwsh -File 'C:\Tools\start-work.ps1'`. Both forward the launcher's flags.
 
 ## Resolve the GUI and window
 
@@ -109,42 +125,43 @@ The command table omits the instance prefix for readability; it is still require
 `wezterm cli spawn` forwards the planner's environment into the new pane:
 
 - **Claude Code planner:** tool shells carry `CLAUDE_CODE_CHILD_SESSION=1`, `CLAUDECODE`, `CLAUDE_PID`, and other `CLAUDE_CODE_*` variables (session id, messaging socket/token, `CLAUDE_CODE_FORCE_SESSION_PERSISTENCE`). Without stripping them, a Claude executor reports `Transcript saving is off` and reuses planner session state.
-- **Antigravity (`agy`) planner:** tool shells carry `ANTIGRAVITY_LS_ADDRESS`, `ANTIGRAVITY_CSRF_TOKEN`, `ANTIGRAVITY_CONVERSATION_ID`, `ANTIGRAVITY_PROJECT_ID`, `ANTIGRAVITY_TRAJECTORY_ID`, and `ANTIGRAVITY_SOURCE_METADATA`. Strip every `ANTIGRAVITY_*` variable before launching either a `claude-ds` executor or a separate `agy` executor so the child starts its own root session/conversation instead of inheriting the planner's language-server context.
+- **Antigravity (`agy`) planner:** tool shells carry `ANTIGRAVITY_LS_ADDRESS`, `ANTIGRAVITY_CSRF_TOKEN`, `ANTIGRAVITY_CONVERSATION_ID`, `ANTIGRAVITY_PROJECT_ID`, `ANTIGRAVITY_TRAJECTORY_ID`, and `ANTIGRAVITY_SOURCE_METADATA`. Strip every `ANTIGRAVITY_*` variable so the executor starts its own session.
 - Also clear `NO_COLOR` (Codex and some tools export it) while preserving `TERM`, `COLORTERM`, and non-session `CLAUDE_*` configuration variables.
 
 ### POSIX (`sh`) launch
 
-Default `claude-ds` executor (works from Claude, `agy`, or Codex planners):
+Default Claude Code executor
 
 ```bash
 WEZTERM_UNIX_SOCKET="$planner_socket" wezterm cli spawn --pane-id "$planner_pane" --cwd "$checkout" -- \
   sh -c 'exec env -u NO_COLOR $(env | sed -nE "s/^(CLAUDECODE|CLAUDE_PID|CLAUDE_CODE_[A-Z0-9_]*|ANTIGRAVITY_[A-Z0-9_]*)=.*/-u \1/p") \
-    claude --settings "$HOME/.claude/deepseek.json" --dangerously-skip-permissions \
+    "${CLAUDE_BIN:-claude}" --dangerously-skip-permissions \
       --effort max -n "exec-<task>"'
 ```
 
-Optional `agy` executor (when requested instead of `claude-ds`):
+Antigravity executor
 
 ```bash
 WEZTERM_UNIX_SOCKET="$planner_socket" wezterm cli spawn --pane-id "$planner_pane" --cwd "$checkout" -- \
   sh -c 'exec env -u NO_COLOR $(env | sed -nE "s/^(CLAUDECODE|CLAUDE_PID|CLAUDE_CODE_[A-Z0-9_]*|ANTIGRAVITY_[A-Z0-9_]*)=.*/-u \1/p") \
-    agy'
+    "${AGY_BIN:-agy}" --dangerously-skip-permissions'
 ```
 
 ### Windows PowerShell (`pwsh`) launch
 
-Default `claude-ds` executor on Windows:
+Default Claude Code executor on Windows
 
 ```powershell
 $env:WEZTERM_UNIX_SOCKET = $plannerSocket
 wezterm.exe cli spawn --pane-id $plannerPane --cwd $checkout -- pwsh -NoProfile -Command '
   Remove-Item Env:NO_COLOR -ErrorAction SilentlyContinue
   Get-ChildItem Env: | Where-Object { $_.Name -match "^(CLAUDECODE|CLAUDE_PID|CLAUDE_CODE_|ANTIGRAVITY_)" } | Remove-Item
-  & claude --settings "$HOME\.claude\deepseek.json" --dangerously-skip-permissions --effort max -n "exec-<task>"
+  $program = if ($env:CLAUDE_BIN) { $env:CLAUDE_BIN } else { "claude" }
+  & $program --dangerously-skip-permissions --effort max -n "exec-<task>"
 '
 ```
 
-Optional `agy` executor on Windows: replace the final `& claude ...` line with `& agy.exe`.
+For Antigravity on Windows, select `$env:AGY_BIN` or `agy.exe` and invoke it with `--dangerously-skip-permissions` for the default permission mode.
 
 Keep the same environment-stripping wrapper when resuming an executor in a new tab or invoking the executor inside a login shell (for example `zsh -ic '...; exec zsh'` if the tab must stay open after exit).
 
