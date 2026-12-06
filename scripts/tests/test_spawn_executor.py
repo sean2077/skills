@@ -159,7 +159,7 @@ class SpawnExecutorTests(unittest.TestCase):
                 "FIXTURE_", "AGENT_PANES_", "SPAWN_",
             )):
                 del self.env[key]
-        for key in ("CLAUDECODE", "CLAUDE_PID", "NO_COLOR", "MESSAGING_SKILL_DIR"):
+        for key in ("CLAUDECODE", "CLAUDE_PID", "CLAUDE_BIN", "AGY_BIN", "NO_COLOR", "MESSAGING_SKILL_DIR"):
             self.env.pop(key, None)
 
         self.env.update({
@@ -227,6 +227,7 @@ class SpawnExecutorTests(unittest.TestCase):
         res = subprocess.run(
             [NODE, "--input-type=module", "-e", full],
             cwd=self.work,
+            env=self.env,
             capture_output=True,
             text=True,
             timeout=15,
@@ -278,6 +279,13 @@ class SpawnExecutorTests(unittest.TestCase):
         self.assertIn("--pane-id", spawn_call["argv"])
         self.assertEqual("2", spawn_call["argv"][spawn_call["argv"].index("--pane-id") + 1])
         self.assertEqual(str(self.checkout.resolve()), spawn_call["argv"][spawn_call["argv"].index("--cwd") + 1])
+
+        launch = spawn_call["argv"][spawn_call["argv"].index("--") + 1:]
+        if os.name == "nt":
+            self.assertIn("& 'claude' '--dangerously-skip-permissions'", launch[-1])
+        else:
+            self.assertEqual(["claude", "--dangerously-skip-permissions", "--effort", "max", "-n", "exec-t1"], launch[4:])
+        self.assertNotIn("--settings", " ".join(launch))
 
         title_call = next(c for c in calls if c["argv"][2] == "set-tab-title")
         self.assertEqual(["cli", "--no-auto-start", "set-tab-title", "--pane-id", "7", "T1 perf-opt"], title_call["argv"])
@@ -405,7 +413,7 @@ class SpawnExecutorTests(unittest.TestCase):
 
     def test_clean_env_argv_unix_and_windows_quoting(self):
         res = self.eval_spawner(r"""
-        const unixDefault = sp.buildCleanLaunchArgv({
+        const unixDeepseek = sp.buildCleanLaunchArgv({
           harness: "claude",
           profile: "deepseek",
           permissionMode: "yolo",
@@ -427,7 +435,7 @@ class SpawnExecutorTests(unittest.TestCase):
           harness: "claude",
           profile: "C:\\Users\\O'Brien Space\\.claude\\custom.json",
           permissionMode: "yolo",
-          name: "exec 'quoted'",
+          name: "O’Brien's executor",
           keepShell: true,
           platform: "win32",
           homeDir: "C:\\Users\\O'Brien Space",
@@ -437,10 +445,10 @@ class SpawnExecutorTests(unittest.TestCase):
           platform: "win32",
           homeDir: "C:\\Users\\sean",
         });
-        console.log(JSON.stringify({ unixDefault, unixNarrow, winClaude, winAgy }));
+        console.log(JSON.stringify({ unixDeepseek, unixNarrow, winClaude, winAgy }));
         """)
 
-        u = res["unixDefault"]
+        u = res["unixDeepseek"]
         self.assertEqual(["sh", "-c"], u[:2])
         self.assertEqual("spawn-executor", u[3])
         self.assertEqual(
@@ -463,7 +471,7 @@ class SpawnExecutorTests(unittest.TestCase):
         self.assertIn("Remove-Item Env:NO_COLOR", ps_cmd)
         self.assertIn("CLAUDECODE|CLAUDE_PID|CLAUDE_CODE_|ANTIGRAVITY_", ps_cmd)
         self.assertIn(r"'C:\Users\O''Brien Space\.claude\custom.json'", ps_cmd)
-        self.assertIn("'exec ''quoted'''", ps_cmd)
+        self.assertIn("'O’’Brien''s executor'", ps_cmd)
 
         wa = res["winAgy"]
         self.assertEqual(["pwsh", "-NoProfile", "-Command"], wa[:3])
@@ -483,51 +491,68 @@ class SpawnExecutorTests(unittest.TestCase):
         self.assertEqual(["agy", "--mode", "plan"], agy_modes["plan"][4:])
         self.assertEqual(["agy"], agy_modes["defaultMode"][4:])
 
-        # Execute the real Unix clean-env wrapper on POSIX to verify env stripping & argument preservation
-        if os.name != "nt":
-            exec_argv = self.eval_spawner(f"""
-            console.log(JSON.stringify(sp.buildCleanLaunchArgv({{
-              harness: "agy",
-              platform: "linux",
-              agyBin: {json.dumps(sys.executable)},
-            }})));
-            """)
-            # Replace target command after "spawn-executor" to inspect cleaned environment
-            probe_cmd = exec_argv[:4] + [
-                sys.executable, "-c",
-                "import json, os, sys; print(json.dumps({"
-                "'args': sys.argv[1:], "
-                "'stripped': {k: os.environ.get(k) for k in ['NO_COLOR','CLAUDECODE','CLAUDE_PID','CLAUDE_CODE_CHILD_SESSION','ANTIGRAVITY_CSRF_TOKEN']}, "
-                "'kept': os.environ.get('CLAUDE_KEEP_TEST')"
-                "}))",
-                "path with spaces",
-                "quote's & $HOME",
-            ]
-            dirty_env = os.environ.copy()
-            dirty_env.update({
-                "NO_COLOR": "1",
-                "CLAUDECODE": "1",
-                "CLAUDE_PID": "99999",
-                "CLAUDE_CODE_CHILD_SESSION": "1",
-                "ANTIGRAVITY_CSRF_TOKEN": "secret-tok",
-                "CLAUDE_KEEP_TEST": "preserved",
-            })
-            run = subprocess.run(probe_cmd, env=dirty_env, capture_output=True, text=True, check=True, timeout=10)
-            observed = json.loads(run.stdout)
-            self.assertEqual(["path with spaces", "quote's & $HOME"], observed["args"])
-            self.assertEqual({
-                "NO_COLOR": None,
-                "CLAUDECODE": None,
-                "CLAUDE_PID": None,
-                "CLAUDE_CODE_CHILD_SESSION": None,
-                "ANTIGRAVITY_CSRF_TOKEN": None,
-            }, observed["stripped"])
-            self.assertEqual("preserved", observed["kept"])
+    def test_manager_command_and_arguments_reach_the_executor(self):
+        self.write_state(screens=[READY_CLAUDE_SCREEN])
+        # Stand in for a profile manager and observe exactly what the pane would run.
+        session_vars = ("NO_COLOR", "CLAUDECODE", "CLAUDE_PID", "CLAUDE_CODE_CHILD_SESSION", "ANTIGRAVITY_CSRF_TOKEN")
+        probe = self.work / "profile manager.py"
+        probe.write_text(
+            "import json, os, sys\n"
+            f"inherited = [name for name in {session_vars!r} if name in os.environ]\n"
+            "print(json.dumps([sys.argv[1:], inherited, os.getenv('CLAUDE_CONFIG_DIR')]))\n",
+            encoding="utf-8",
+        )
+        prefix = ["run", "O’Brien's work & $HOME", "", "--", "claude", "--help"]
+        env = self.env.copy()
+        env.update(dict.fromkeys(session_vars, "inherited"))
+        env["CLAUDE_BIN"] = "unused-env-wrapper"
+        env["CLAUDE_CONFIG_DIR"] = str(self.work / "config dir")
+        res = self.run_spawner(
+            "--cwd", self.checkout, "--title", "Work account",
+            "--planner-pane", "2", "--planner-socket", self.socket,
+            "--permission-mode", "plan", "--model", "my-model",
+            "--", sys.executable, probe, *prefix, env=env,
+        )
+        self.assertEqual(0, res.returncode, res.stderr)
+        self.assertEqual("claude", json.loads(res.stdout)["harness"])
+        spawn = next(c["argv"] for c in self.calls() if c["argv"][2] == "spawn")
+        run = subprocess.run(
+            spawn[spawn.index("--") + 1:],
+            env=env, capture_output=True, text=True, check=True, timeout=15,
+        )
+        args, inherited, config_dir = json.loads(run.stdout)
+        self.assertEqual(prefix + ["--permission-mode", "plan", "--effort", "max", "--model", "my-model"], args)
+        self.assertEqual([], inherited)
+        self.assertEqual(env["CLAUDE_CONFIG_DIR"], config_dir)
+
+    def test_per_harness_binary_fallback_and_explicit_wrapper(self):
+        result = self.eval_spawner("""
+        const env = {CLAUDE_BIN: "/custom dir/claude", AGY_BIN: "agy-work"};
+        const targets = ["claude", "agy"].flatMap(harness =>
+          [null, ["my-wrapper"]].map(commandArgv =>
+            sp.buildCleanLaunchArgv({harness, env, commandArgv, platform: "linux"}).slice(4)
+          )
+        );
+        console.log(JSON.stringify(targets));
+        """)
+        claude_flags = ["--dangerously-skip-permissions", "--effort", "max"]
+        agy_flags = ["--dangerously-skip-permissions"]
+        self.assertEqual([
+            ["/custom dir/claude", *claude_flags], ["my-wrapper", *claude_flags],
+            ["agy-work", *agy_flags], ["my-wrapper", *agy_flags],
+        ], result)
 
     def test_validation_rejects_bad_args_and_cmd_wrappers_before_spawn(self):
         # Missing required flags
         self.assertEqual(1, self.run_spawner("--title", "no-cwd").returncode)
         self.assertEqual(1, self.run_spawner("--cwd", str(self.checkout)).returncode)
+        for suffix in (["--"], ["--", ""], ["--", "  ", "arg"]):
+            with self.subTest(suffix=suffix):
+                res = self.run_spawner(
+                    "--cwd", self.checkout, "--title", "Missing command",
+                    "--planner-pane", "2", "--planner-socket", self.socket, *suffix,
+                )
+                self.assertEqual(1, res.returncode, res.stdout)
         # Missing task file
         self.assertEqual(
             1,
