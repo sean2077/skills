@@ -278,7 +278,7 @@ class SpawnExecutorTests(unittest.TestCase):
         self.assertEqual(self.socket, spawn_call["socket"])
         self.assertIn("--pane-id", spawn_call["argv"])
         self.assertEqual("2", spawn_call["argv"][spawn_call["argv"].index("--pane-id") + 1])
-        self.assertEqual(str(self.checkout.resolve()), spawn_call["argv"][spawn_call["argv"].index("--cwd") + 1])
+        self.assertEqual(str(self.checkout), spawn_call["argv"][spawn_call["argv"].index("--cwd") + 1])
 
         launch = spawn_call["argv"][spawn_call["argv"].index("--") + 1:]
         if os.name == "nt":
@@ -292,8 +292,8 @@ class SpawnExecutorTests(unittest.TestCase):
 
         send_calls = [c for c in calls if c["argv"][2] == "send-text"]
         self.assertEqual(2, len(send_calls))
-        self.assertIn(str(task_file.resolve()), send_calls[0]["stdin"])
-        self.assertIn(str(result_file.resolve()), send_calls[0]["stdin"])
+        self.assertIn(str(task_file), send_calls[0]["stdin"])
+        self.assertIn(str(result_file), send_calls[0]["stdin"])
         self.assertIn("pane 2", send_calls[0]["stdin"])
         self.assertEqual("\r", send_calls[1]["stdin"])
 
@@ -304,7 +304,7 @@ class SpawnExecutorTests(unittest.TestCase):
         self.assertEqual(1, cb["version"])
         self.assertEqual({"pane": "2", "socket": self.socket, "session": "", "name": ""}, cb["target"])
         self.assertEqual("exec-t1 (pane 7)", cb["sender_label"])
-        self.assertEqual(str(result_file.resolve()), cb["result_file"])
+        self.assertEqual(str(result_file), cb["result_file"])
         self.assertFalse(cb["fallback_terminal"])
         self.assertEqual(str(MESSAGING_DIR.resolve()), cb["skills_dir"])
         self.assertIsInstance(cb["armed_at"], int)
