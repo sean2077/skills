@@ -509,7 +509,7 @@ class SemverChangelogExtractionTests(unittest.TestCase):
                 "## [v1.2.3] — 2026-07-21\n\n- first\n\n"
                 "## [v1.2.3] — 2026-07-21\n\n- second\n"
             ),
-            "malformed": "## [v1.2.3] - 2026-07-21\n\n- notes\n",
+            "malformed": "## [v1.2.3] / 2026-07-21\n\n- notes\n",
             "invalid-date": "## [v1.2.3] — 2026-02-30\n\n- notes\n",
             "empty": "## [v1.2.3] — 2026-07-21\n\n## [older] — 2026-07-20\n",
         }

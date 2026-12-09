@@ -10,12 +10,7 @@
 *.sh text eol=lf
 *.py text eol=lf
 evals/agent-skills/**/suite.json text eol=lf
-.agents/tools/*.sh text eol=lf
-.agents/tools/hooks/*.sh text eol=lf
 .agents/tools/*.py text eol=lf
-.agents/tools/hooks/*.py text eol=lf
-.agents/relink-skills.sh text eol=lf
-.agents/*.py text eol=lf
 .agents/tools/release/*.py text eol=lf
 .agents/tools/release/*.md text eol=lf
 .agents/conventions/*.md text eol=lf

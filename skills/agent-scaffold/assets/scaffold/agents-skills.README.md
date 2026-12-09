@@ -1,19 +1,14 @@
-# .agents/skills/ — project skill SSOT
+# Project Skills (SSOT)
 
-Project-authored skills live here. Claude Code discovers matching real symlinks
-under `.claude/skills/`; Codex reads `.agents/skills/` directly.
+Project-specific skills live here — one directory per skill containing `SKILL.md` (and optional `references/`, `scripts/`, `assets/`).
 
-## Change a project skill
+- **Codex** reads `.agents/skills/` natively.
+- **Claude Code** reads `.claude/skills/`, projected via relative symlinks.
 
-1. Edit `.agents/skills/<name>/SKILL.md` and any local resources.
-2. Run `bash .agents/relink-skills.sh`.
-3. Commit the source and `.claude/skills/<name>` symlink together.
+After adding, renaming, or removing a skill directory, run:
 
-Rules:
+```bash
+python .agents/tools/relink-skills.py
+```
 
-- Do not hand-edit `.claude/skills/` projections.
-- Define third-party skill placement and installation in the project contract; the harness does not choose that policy.
-- Prefix support-only directories with `_`; the relinker skips them.
-- The relinker preserves unrelated entries, but a same-name project and third-party skill is an ownership conflict.
-
-For full authoring conventions, naming, and third-party policy details, load the `agent-scaffold` skill's `references/harness-layout.md` on demand.
+Commit both `.agents/skills/<name>/` and the `.claude/skills/<name>` symlink. Directories prefixed with `_` (e.g. `_draft/`) are ignored by relinking. Third-party skills follow project-owned placement policy; unrelated entries in `.claude/skills/` are preserved.

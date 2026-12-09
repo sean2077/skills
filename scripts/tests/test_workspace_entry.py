@@ -16,8 +16,8 @@ import unittest
 
 
 REPO = Path(__file__).resolve().parents[2]
-SOURCE = REPO / "skills/agent-scaffold/assets/runtime/hooks/hook-paths.py"
-INSTALLED = Path(".agents/tools/hooks/hook-paths.py")
+SOURCE = REPO / "skills/agent-scaffold/assets/runtime/hooks.py"
+INSTALLED = Path(".agents/tools/hooks.py")
 
 
 class WorkspaceEntryTests(unittest.TestCase):
@@ -192,6 +192,26 @@ class WorkspaceEntryTests(unittest.TestCase):
         self.assertEqual((self.external / ".claude/skills/local/SKILL.md").read_text(encoding="utf-8"), "task skill\n")
         self.assertEqual((self.primary / "AGENTS.md").read_text(encoding="utf-8"), "# Primary contract\n")
         self.assertEqual((self.primary / ".agents/skills/local/SKILL.md").read_text(encoding="utf-8"), "primary skill\n")
+
+    def test_paths_mode_outputs_resolved_edited_paths(self):
+        data = {"cwd": str(self.external), "tool_input": {"file_path": "src/file.txt"}}
+        result = subprocess.run(
+            [sys.executable, "-X", "utf8", str(self.external / INSTALLED), "--paths"],
+            input=json.dumps(data), cwd=str(self.external), env=self.env,
+            capture_output=True, text=True, encoding="utf-8", timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            os.path.normcase(result.stdout.strip()),
+            os.path.normcase(str((self.external / "src/file.txt").resolve())),
+        )
+
+    def test_agents_allow_trunk_edit_flag_allows_authorized_edit(self):
+        flag = self.primary / ".agents/allow-trunk-edit"
+        self.write(flag, "")
+        self.guard(self.primary, self.primary, self.primary / "src/file.txt", 0)
+        flag.unlink()
+        self.guard(self.primary, self.primary, self.primary / "src/file.txt", 2)
 
     def test_vendored_hook_matches_catalog_source(self):
         self.assertEqual(SOURCE.read_bytes(), (REPO / INSTALLED).read_bytes())

@@ -20,9 +20,9 @@ git -C "$task" rev-parse HEAD
 # Run subsequent checks with cwd set to "$task".
 ```
 
-Only when no checkout is assigned and scaffold owns creation, run `bash .agents/tools/worktree.sh new <name>` from the primary checkout. Verify the intended remote base: the helper's local trunk is not proof of latest main. A shell `cd` does not reload host guidance or permissions. Pass peers the absolute checkout and reviewed revision; see [workspace context](../skills/agent-scaffold/references/workspace-context.md).
+Only when no checkout is assigned and scaffold owns creation, run `python .agents/tools/worktree.py new <name>` from the primary checkout. Verify the intended remote base: the helper's local trunk is not proof of latest main. A shell `cd` does not reload host guidance or permissions. Pass peers the absolute checkout and reviewed revision; see [harness architecture](../skills/agent-scaffold/references/harness-architecture.md).
 
-For a PR/MR, publish the task branch and verify the actual change request. Do not use `done` as an implicit merge or cleanup: `done --dir <absolute-wt>` merges, pushes, and removes a scaffold-owned worktree only with explicit authorization. External owners retain lifecycle control. Release the owning process's directory handle before removal; a child `cd` cannot release its Windows handle. For cleanup-pending status after Git unregisters the target, follow [Windows cleanup and recovery](../skills/agent-scaffold/references/platform-support.md#recover-an-already-unregistered-directory).
+For a PR/MR, publish the task branch and verify the actual change request; use `python .agents/tools/worktree.py remove --dir <absolute-wt>` to clean up PR/MR-merged or discarded worktrees without local merge. Do not use `done` as an implicit merge or cleanup: `done --dir <absolute-wt>` merges, pushes, and removes a scaffold-owned worktree only with explicit authorization. External owners retain lifecycle control. Release the owning process's directory handle before removal; a child `cd` cannot release its Windows handle. For cleanup-pending status after Git unregisters the target, follow [Windows locked-directory worktree cleanup](../skills/agent-scaffold/references/platform-support.md#windows-locked-directory-worktree-cleanup).
 
 ## Select checks by changed surface
 
@@ -71,13 +71,13 @@ Use temporary real Git repositories, the actual installer, and real symlinks for
 | Question | Owning evidence |
 |---|---|
 | Does installation preserve existing layouts, project prose, staged/dirty state, and read-only modes? | `scripts/tests/test_project_conventions.py`, core/workspace tests, and E2E |
-| Are pending/recorded/none selection records, legacy migration and conflicts, opt-outs, invalid inputs, and repeated runs handled correctly? | `scripts/tests/test_guidance_selection.py` and real installation tests |
-| Are selected convention guides installed, routed from the managed block, and byte-checked by verify? | `scripts/tests/test_guidance_selection.py` installer tests, including edited guides and removed routes |
+| Are feature switches (`profile`, `conventions`, `release`), one-shot v1→v2 migration, retired-file cleanup, and corrupt legacy records handled correctly? | `scripts/tests/test_guidance_selection.py` and real installation tests |
+| Are enabled convention guides installed, routed from the managed block, and byte-checked by verify? | `scripts/tests/test_guidance_selection.py` and `scripts/tests/test_agent_scaffold_core.py` |
 | Does an Agent without the skill find and follow an installed guide during ordinary work? | The `plan-retirement` and `timeout-docs` [task pairs](../evals/tasks/README.md#installed-guide-pairs); their reference actions test the oracle, not live behavior |
 | Is project guidance usable and linked without reviving retired templates? | [Task outcome fixtures](../evals/tasks/README.md); bounded artifact/reader-route oracles |
 | Does a model choose the intended route or report a selection decision? | [Routing probes](../evals/agent-skills/README.md); not actual onboarding dialogue or completed guidance |
 
-A saved selection is a preference, not semantic completion. The CLI does not read stdin; runtime-only callers must not invent an onboarding answer. Reference actions test oracles, not live Agent adaptation. Preserve source-owned testing/TDD/coverage clauses; guidance fixtures do not establish prose quality or actual RED/GREEN traces.
+A saved selection is a preference, not semantic completion. The CLI does not read stdin; runtime-only callers must not invent feature toggles or skip existing preferences. Reference actions test oracles, not live Agent adaptation. Preserve source-owned testing/TDD/coverage clauses; guidance fixtures do not establish prose quality or actual RED/GREEN traces.
 
 ## Evaluation evidence
 
@@ -103,7 +103,7 @@ Edit the [canonical source](architecture.md#source-and-generated-ownership), the
 python scripts/generate_p0_runtimes.py
 ```
 
-Rerun the affected `--check` and behavior tests. Refresh scaffold-owned runtime/contract through the catalog skill's `upgrade`, then `verify`. Project skills use `bash .agents/relink-skills.sh`; project subagents use `python .agents/tools/generate-subagents.py` and its `--check`. Commit sources and projections together; do not patch generated files to hide drift.
+Rerun the affected `--check` and behavior tests. Refresh scaffold-owned runtime/contract through the catalog skill's `upgrade`, then `verify`. Project skills use `python .agents/tools/relink-skills.py`; project subagents use `python .agents/tools/generate-subagents.py` and its `--check`. Commit sources and projections together; do not patch generated files to hide drift.
 
 ## Installer checks
 
@@ -129,4 +129,4 @@ python .agents/tools/release/release-plan.py --repo . --release-branch main --js
 
 Schema 2 status `analyzed` means local supported-format analysis, not branch-policy compliance, publishability, or authorization. Derive `--release-branch` from explicit policy and resolve attention before mutation.
 
-The analyzer and [changelog extractor](../.agents/tools/release/extract-changelog.py) are scaffold runtime for the selected `release` domain. Edit canonical sources under `skills/agent-scaffold/assets/runtime/release/`, then refresh with `agent-scaffold upgrade`; the scaffold gate rejects installed drift.
+The analyzer and [changelog extractor](../.agents/tools/release/extract-changelog.py) are scaffold runtime installed when `release=on`. Edit canonical sources under `skills/agent-scaffold/assets/runtime/release/`, then refresh with `agent-scaffold upgrade`; the scaffold gate rejects installed drift.

@@ -1,5 +1,5 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "assets": [
     {
       "id": "contract.line-endings",
@@ -43,64 +43,24 @@
     },
     {
       "id": "runtime.worktree",
-      "source": "assets/runtime/worktree.sh",
-      "target": ".agents/tools/worktree.sh",
+      "source": "assets/runtime/worktree.py",
+      "target": ".agents/tools/worktree.py",
       "strategy": "copy",
       "profiles": ["default"],
       "executable": true
     },
     {
-      "id": "runtime.trunk-guard",
-      "source": "assets/runtime/hooks/trunk_edit_guard.sh",
-      "target": ".agents/tools/hooks/trunk_edit_guard.sh",
-      "strategy": "copy",
-      "profiles": ["default"],
-      "executable": true
-    },
-    {
-      "id": "runtime.authority-budget",
-      "source": "assets/runtime/hooks/authority_doc_budget.sh",
-      "target": ".agents/tools/hooks/authority_doc_budget.sh",
-      "strategy": "copy",
-      "profiles": ["default", "light"],
-      "executable": true
-    },
-    {
-      "id": "runtime.hook-common",
-      "source": "assets/runtime/hooks/hook-common.sh",
-      "target": ".agents/tools/hooks/hook-common.sh",
-      "strategy": "copy",
-      "profiles": ["default", "light"],
-      "executable": true
-    },
-    {
-      "id": "runtime.hook-launcher",
-      "source": "assets/runtime/hooks/hook-launcher.sh",
-      "target": ".agents/tools/hooks/hook-launcher.sh",
-      "strategy": "copy",
-      "profiles": ["default", "light"],
-      "executable": true
-    },
-    {
-      "id": "runtime.hook-paths",
-      "source": "assets/runtime/hooks/hook-paths.py",
-      "target": ".agents/tools/hooks/hook-paths.py",
+      "id": "runtime.hooks",
+      "source": "assets/runtime/hooks.py",
+      "target": ".agents/tools/hooks.py",
       "strategy": "copy",
       "profiles": ["default", "light"],
       "executable": true
     },
     {
       "id": "runtime.relink-skills",
-      "source": "assets/runtime/relink-skills.sh",
-      "target": ".agents/relink-skills.sh",
-      "strategy": "copy",
-      "profiles": ["default", "light"],
-      "executable": true
-    },
-    {
-      "id": "runtime.symlink-manager",
-      "source": "assets/runtime/symlink-manager.py",
-      "target": ".agents/symlink-manager.py",
+      "source": "assets/runtime/relink-skills.py",
+      "target": ".agents/tools/relink-skills.py",
       "strategy": "copy",
       "profiles": ["default", "light"],
       "executable": true
@@ -119,7 +79,16 @@
       "target": ".agents/tools/release/README.md",
       "strategy": "copy",
       "profiles": ["default", "light"],
-      "domains": ["release"],
+      "feature": "release",
+      "executable": false
+    },
+    {
+      "id": "runtime.release-reference",
+      "source": "assets/runtime/release/reference.md",
+      "target": ".agents/tools/release/reference.md",
+      "strategy": "copy",
+      "profiles": ["default", "light"],
+      "feature": "release",
       "executable": false
     },
     {
@@ -128,7 +97,7 @@
       "target": ".agents/tools/release/release-plan.py",
       "strategy": "copy",
       "profiles": ["default", "light"],
-      "domains": ["release"],
+      "feature": "release",
       "executable": true
     },
     {
@@ -137,8 +106,8 @@
       "target": ".agents/tools/release/extract-changelog.py",
       "strategy": "copy",
       "profiles": ["default", "light"],
-      "domains": ["release"],
-      "executable": false
+      "feature": "release",
+      "executable": true
     },
     {
       "id": "convention.docs",
@@ -146,25 +115,16 @@
       "target": ".agents/conventions/docs.md",
       "strategy": "copy",
       "profiles": ["default", "light"],
-      "domains": ["docs"],
+      "feature": "conventions",
       "executable": false
     },
     {
-      "id": "convention.docs-reorganization",
-      "source": "assets/conventions/docs-reorganization.md",
-      "target": ".agents/conventions/docs-reorganization.md",
+      "id": "convention.tools-and-env",
+      "source": "assets/conventions/tools-and-env.md",
+      "target": ".agents/conventions/tools-and-env.md",
       "strategy": "copy",
       "profiles": ["default", "light"],
-      "domains": ["docs"],
-      "executable": false
-    },
-    {
-      "id": "convention.tools",
-      "source": "assets/conventions/tools.md",
-      "target": ".agents/conventions/tools.md",
-      "strategy": "copy",
-      "profiles": ["default", "light"],
-      "domains": ["tools"],
+      "feature": "conventions",
       "executable": false
     },
     {
@@ -173,7 +133,7 @@
       "target": ".agents/conventions/testing.md",
       "strategy": "copy",
       "profiles": ["default", "light"],
-      "domains": ["testing"],
+      "feature": "conventions",
       "executable": false
     },
     {
@@ -182,7 +142,7 @@
       "target": ".agents/conventions/specs.md",
       "strategy": "copy",
       "profiles": ["default", "light"],
-      "domains": ["specs"],
+      "feature": "conventions",
       "executable": false
     },
     {
@@ -191,7 +151,7 @@
       "target": ".agents/conventions/terminology.md",
       "strategy": "copy",
       "profiles": ["default", "light"],
-      "domains": ["terminology"],
+      "feature": "conventions",
       "executable": false
     },
     {
@@ -200,16 +160,7 @@
       "target": ".agents/conventions/git.md",
       "strategy": "copy",
       "profiles": ["default", "light"],
-      "domains": ["git"],
-      "executable": false
-    },
-    {
-      "id": "convention.environment",
-      "source": "assets/conventions/environment.md",
-      "target": ".agents/conventions/environment.md",
-      "strategy": "copy",
-      "profiles": ["default", "light"],
-      "domains": ["environment"],
+      "feature": "conventions",
       "executable": false
     },
     {
@@ -218,7 +169,7 @@
       "target": ".agents/conventions/NOTICE.md",
       "strategy": "copy",
       "profiles": ["default", "light"],
-      "domains": ["testing", "terminology"],
+      "feature": "conventions",
       "executable": false
     },
     {
@@ -238,43 +189,52 @@
       "executable": false
     }
   ],
+  "retired_assets": [
+    ".agents/relink-skills.sh",
+    ".agents/symlink-manager.py",
+    ".agents/tools/worktree.sh",
+    ".agents/tools/hooks/hook-paths.py",
+    ".agents/tools/hooks/hook-common.sh",
+    ".agents/tools/hooks/hook-launcher.sh",
+    ".agents/tools/hooks/trunk_edit_guard.sh",
+    ".agents/tools/hooks/authority_doc_budget.sh",
+    ".agents/conventions/docs-reorganization.md",
+    ".agents/conventions/tools.md",
+    ".agents/conventions/environment.md",
+    ".agents/scaffold.json"
+  ],
   "line_invariants": [
     {
       "id": "contract.gitignore-personal",
       "target": ".gitignore",
       "profiles": ["default", "light"],
-      "lines": [".claude/settings.local.json"]
+      "lines": [
+        ".claude/settings.local.json",
+        ".agents/.symlink-probe-*/"
+      ]
     },
     {
       "id": "contract.gitignore-worktree",
       "target": ".gitignore",
       "profiles": ["default"],
-      "lines": [".worktrees/", ".claude/allow-trunk-edit"]
-    },
-    {
-      "id": "contract.gitignore-symlink-probe",
-      "target": ".gitignore",
-      "profiles": ["default", "light"],
-      "lines": [".agent-scaffold-symlink-*/"]
+      "lines": [
+        ".worktrees/",
+        ".agents/allow-trunk-edit"
+      ]
     },
     {
       "id": "contract.gitattributes",
       "target": ".gitattributes",
       "profiles": ["default", "light"],
       "lines": [
-        ".agents/tools/*.sh text eol=lf",
-        ".agents/tools/hooks/*.sh text eol=lf",
-        ".agents/tools/*.py text eol=lf",
-        ".agents/tools/hooks/*.py text eol=lf",
-        ".agents/relink-skills.sh text eol=lf",
-        ".agents/*.py text eol=lf"
+        ".agents/tools/*.py text eol=lf"
       ]
     },
     {
       "id": "contract.gitattributes-release",
       "target": ".gitattributes",
       "profiles": ["default", "light"],
-      "domains": ["release"],
+      "feature": "release",
       "lines": [
         ".agents/tools/release/*.py text eol=lf",
         ".agents/tools/release/*.md text eol=lf"
@@ -284,10 +244,22 @@
       "id": "contract.gitattributes-conventions",
       "target": ".gitattributes",
       "profiles": ["default", "light"],
-      "domains": ["docs", "tools", "testing", "specs", "terminology", "git", "environment"],
+      "feature": "conventions",
       "lines": [
         ".agents/conventions/*.md text eol=lf"
       ]
     }
-  ]
+  ],
+  "retired_lines": {
+    ".gitignore": [
+      ".agent-scaffold-symlink-*/"
+    ],
+    ".gitattributes": [
+      ".agents/tools/*.sh text eol=lf",
+      ".agents/tools/hooks/*.sh text eol=lf",
+      ".agents/tools/hooks/*.py text eol=lf",
+      ".agents/relink-skills.sh text eol=lf",
+      ".agents/*.py text eol=lf"
+    ]
+  }
 }

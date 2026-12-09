@@ -20,4 +20,5 @@ uv.lock
 .pairroom/
 
 # agent-scaffold symlink capability probe (crash residue; normally removed)
-.agent-scaffold-symlink-*/
+.agents/.symlink-probe-*/
+.agents/allow-trunk-edit
