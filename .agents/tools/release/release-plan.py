@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
+import shutil
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -23,12 +25,14 @@ SEMVER_RE = re.compile(
     r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
     r"(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$"
 )
+SEMVER_SHAPED_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:[-+].*)?$")
 CREATED_PRERELEASE_RE = re.compile(r"^[a-z][a-z0-9-]*\.[1-9][0-9]*$")
 CONVENTIONAL_RE = re.compile(r"^([A-Za-z]+)(?:\([^)]+\))?(!)?:\s+\S")
 BREAKING_FOOTER_RE = re.compile(r"(?m)^BREAKING(?: CHANGE|-CHANGE):")
 PATCH_TYPES = frozenset(
     {"fix", "perf", "refactor", "docs", "chore", "test", "build", "style", "ci"}
 )
+GIT_ENV_STRIP = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_PREFIX")
 GIT_OPERATION_MARKERS = {
     "merge": ("MERGE_HEAD",),
     "rebase/am": ("rebase-merge", "rebase-apply"),
@@ -64,15 +68,23 @@ class SemVer:
 
 
 def run_git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess:
-    completed = subprocess.run(
-        ["git", "-C", str(repo), *args],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-    )
+    env = os.environ.copy()
+    for key in GIT_ENV_STRIP:
+        env.pop(key, None)
+    git_bin = shutil.which("git", path=env.get("PATH")) or "git"
+    try:
+        completed = subprocess.run(
+            [git_bin, "-C", str(repo), *args],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            check=False,
+        )
+    except OSError as exc:
+        raise GitError(f"git {' '.join(args)}: {exc}") from exc
     if check and completed.returncode != 0:
         detail = completed.stderr.strip() or completed.stdout.strip() or "unknown Git error"
         raise GitError(f"git {' '.join(args)}: {detail}")
@@ -119,27 +131,31 @@ def tag_exists(repo: Path, tag: str) -> bool:
 
 
 def peel_tag(repo: Path, tag: str) -> str:
-    return run_git(repo, "rev-parse", f"{tag}^{{commit}}").stdout.strip()
+    return run_git(repo, "rev-parse", f"refs/tags/{tag}^{{commit}}").stdout.strip()
 
 
 def read_commits(repo: Path, revision: str) -> List[Dict[str, str]]:
     """Read the entire commit range in one `git log` invocation (no N+1 `git show`)."""
-    output = run_git(repo, "log", "--format=%H%x1f%h%x1f%P%x1f%s%x1f%b%x1e", revision).stdout
+    output = run_git(
+        repo,
+        "log",
+        "--no-show-signature",
+        "--format=%H%x00%h%x00%P%x00%s%x00%b%x00",
+        revision,
+        "--",
+    ).stdout
+    if not output:
+        return []
+    parts = output.split("\x00")
     commits: List[Dict[str, str]] = []
-    for raw in output.split("\x1e"):
-        record = raw.lstrip("\n")
-        if not record:
-            continue
-        fields = record.split("\x1f", 4)
-        if len(fields) != 5:
-            continue
+    for idx in range(0, len(parts) - 4, 5):
         commits.append(
             {
-                "hash": fields[0].strip(),
-                "short_hash": fields[1].strip(),
-                "parents": fields[2].strip(),
-                "subject": fields[3].strip(),
-                "body": fields[4].strip(),
+                "hash": parts[idx].strip(),
+                "short_hash": parts[idx + 1].strip(),
+                "parents": parts[idx + 2].strip(),
+                "subject": parts[idx + 3].strip(),
+                "body": parts[idx + 4].strip(),
             }
         )
     return commits
@@ -214,6 +230,15 @@ def analysis_scope_name(prefix: str) -> str:
     return f"local-{prefix}-prefixed-semver"
 
 
+def validate_tag_prefix(repo: Path, prefix: str) -> None:
+    if any(ch in prefix for ch in ("\x00", "\r", "\n", "\t", " ")):
+        raise ValueError(f"invalid --tag-prefix {prefix!r}: must not contain whitespace or control characters")
+    if prefix:
+        cp = run_git(repo, "check-ref-format", f"refs/tags/{prefix}0.1.0", check=False)
+        if cp.returncode != 0:
+            raise ValueError(f"invalid --tag-prefix {prefix!r}: does not produce a valid Git tag reference")
+
+
 def build_plan(
     repo_arg: str,
     target: Optional[str],
@@ -221,6 +246,7 @@ def build_plan(
     tag_prefix: str = "v",
 ) -> Dict[str, Any]:
     repo = resolve_repo(repo_arg)
+    validate_tag_prefix(repo, tag_prefix)
     checks: List[Dict[str, Any]] = []
     attention: List[Dict[str, str]] = []
     warnings: List[str] = []
@@ -309,7 +335,7 @@ def build_plan(
     other_format_tags: List[str] = []
     for tag in run_git(repo, "tag", "--merged", "HEAD").stdout.splitlines():
         rest = tag[len(tag_prefix) :] if tag.startswith(tag_prefix) else ""
-        if tag.startswith(tag_prefix) and rest and rest[0].isdigit():
+        if tag.startswith(tag_prefix) and SEMVER_SHAPED_RE.fullmatch(rest):
             version = parse_semver(tag, tag_prefix)
             if version is None:
                 invalid_tags.append(tag)
@@ -468,6 +494,13 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(errors="replace")
+            except (OSError, ValueError):
+                pass
     args = parse_args(argv)
     try:
         plan = build_plan(args.repo, args.target, args.release_branch, args.tag_prefix)

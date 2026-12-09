@@ -7,7 +7,7 @@
 # Exit 0 = all checks passed, 1 = failure. Needs git, bash, and Python 3.8+.
 set -uo pipefail
 
-usage() { sed -n '2,7p' "$0" | sed 's/^# \?//'; exit "${1:-0}"; }
+usage() { sed -n '2,7p' "$0" | sed 's/^# //; s/^#$//'; exit "${1:-0}"; }
 case "$#" in
   0) ;;
   1) case "$1" in -h|--help) usage 0 ;; *) usage 2 ;; esac ;;
@@ -80,6 +80,10 @@ check "PYTHON_BIN with spaces works" test "$?" = 0
 echo "== 2. Fresh apply, real symlinks, verify, idempotency =="
 A="$work/fresh-default"
 init_repo "$A"
+if [ "${AGENT_SCAFFOLD_E2E_REQUIRE_SYMLINKS:-0}" = "1" ]; then
+  ( cd "$A" && bash "$H" doctor --json ) > "$work/doctor.json" 2>&1
+  check "mandatory real-symlink doctor passes" run_py -c 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); assert d["ok"] is True' "$work/doctor.json"
+fi
 ( cd "$A" && bash "$H" plan --json ) > "$work/plan.json" 2>&1
 check "plan --json exits 0" test "$?" = 0
 check "plan --json parses schema v2" run_py -c 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); assert d["schema_version"]==2 and d["apply_mode"]=="apply" and d["conventions"] is True and d["release"] is False' "$work/plan.json"
@@ -106,7 +110,7 @@ check "relink-skills.py --check passes" test "$?" = 0
 
 echo "== 3. Hooks (--guard, --budget, --paths) & worktree.py lifecycle =="
 git -C "$A" add -A && git -C "$A" commit -q -m "chore: install scaffold"
-printf '{"cwd":"%s","tool_input":{"file_path":"README.md"}}' "$A" \
+run_py -c 'import json,sys; print(json.dumps({"cwd":sys.argv[1],"tool_input":{"file_path":"README.md"}}))' "$A" \
   | run_py -X utf8 "$A/.agents/tools/hooks.py" --guard >"$work/guard.out" 2>&1
 check "hooks.py --guard blocks primary worktree (exit 2)" test "$?" = 2
 check "guard reports BLOCKED" grep -qF "trunk_edit_guard: BLOCKED" "$work/guard.out"
@@ -114,7 +118,7 @@ check "guard reports BLOCKED" grep -qF "trunk_edit_guard: BLOCKED" "$work/guard.
 ( cd "$A" && run_py .agents/tools/worktree.py new --type refactor demo-wt ) >"$work/wt-new.out" 2>&1
 check "worktree.py new --type refactor succeeds" test "$?" = 0
 WT="$A/.worktrees/demo-wt"
-printf '{"cwd":"%s","tool_input":{"file_path":"README.md"}}' "$WT" \
+run_py -c 'import json,sys; print(json.dumps({"cwd":sys.argv[1],"tool_input":{"file_path":"README.md"}}))' "$WT" \
   | run_py -X utf8 "$A/.agents/tools/hooks.py" --guard >/dev/null 2>&1
 check "hooks.py --guard allows linked worktree (exit 0)" test "$?" = 0
 

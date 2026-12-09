@@ -8,7 +8,7 @@
 # `python <skill-dir>/scripts/harness-core.py <mode> [flags]` directly.
 set -euo pipefail
 
-SKILL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SKILL_DIR="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 CORE="$SKILL_DIR/scripts/harness-core.py"
 
 python_compatible() {
@@ -18,8 +18,13 @@ python_compatible() {
 }
 
 PYTHON_CMD=()
-if [[ -n "${PYTHON_BIN:-}" ]] && python_compatible "$PYTHON_BIN"; then
-  PYTHON_CMD=("$PYTHON_BIN")
+if [[ -n "${PYTHON_BIN:-}" ]]; then
+  if python_compatible "$PYTHON_BIN"; then
+    PYTHON_CMD=("$PYTHON_BIN")
+  else
+    printf '[harness] ABORT: PYTHON_BIN=%s is not a working Python 3.8+ interpreter\n' "$PYTHON_BIN" >&2
+    exit 2
+  fi
 elif python_compatible python; then
   PYTHON_CMD=(python)
 elif python_compatible python3; then

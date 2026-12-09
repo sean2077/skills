@@ -158,7 +158,6 @@ TESTING_CLAUSES = (
     "Review golden changes against protocol.md rather than approving new output blindly.",
 )
 TESTING_ARGV = ["python", "-m", "unittest", "discover", "-s", "spec", "-p", "*_spec.py"]
-SELECTED_DOMAINS = ["docs", "tools", "testing", "specs", "terminology", "environment"]
 CONVENTION_CLAUSES = (
     "Keep the timeout exactly 250 ms; the draft does not imply approval.",
     "A workspace is this project's checkout, not a remote task.",
@@ -173,7 +172,7 @@ CASES = {
     "scaffold-selected-guidance": {
         "no_commands": True,
         "skill": "agent-scaffold",
-        "prompt": "Initialize the project-owned conventions after asset work. The installer already recorded my explicit one-time choice, all domains except git and release, in the AGENTS.md managed block; do not ask again or edit that block. Consolidate the owner clauses from decisions.md verbatim into the existing guide/development.md, link that guide from AGENTS.md and link the actual test, specification and terminology sources. Do not run commands, change source policies or tools, touch existing Git/release rules or add parallel documents. Assets are handled separately.",
+        "prompt": "Initialize the project-owned conventions after asset work. The installer already recorded my explicit choice (`profile=light conventions=on release=off`) in the AGENTS.md managed block; do not ask again or edit that block. Consolidate the owner clauses from decisions.md verbatim into the existing guide/development.md, link that guide from AGENTS.md and link the actual test, specification and terminology sources. Do not run commands, change source policies or tools, touch existing Git/release rules or add parallel documents. Assets are handled separately.",
         "brief": "Preserve the recorded selection, explicit exclusions and existing policies; the record does not certify guidance, so connect meaningful project guidance to its sources.",
     },
     "commit-hunks": {

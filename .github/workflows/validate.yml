@@ -228,7 +228,9 @@ jobs:
             evals/agent-skills evals/tasks
           python -m unittest -v scripts.tests.test_p0_agent_workflows
           python -m unittest -v scripts.tests.test_p0_hardening
-          # The release runtime is an installed scaffold asset, so it must run on the scaffold floor.
+          # The release runtime and core scaffold engine must run on the Python 3.8 floor.
+          python scripts/tests/test_agent_scaffold_core.py
+          python scripts/tests/test_guidance_selection.py
           python scripts/tests/test_semver_release_plan.py
           python scripts/tests/test_worktree_cleanup.py
 

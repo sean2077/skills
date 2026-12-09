@@ -10,7 +10,7 @@ Author reusable project subagents once under `.agents/subagents/<name>/` and pro
 └── instructions.md
 ```
 
-- **Name**: lowercase letters/digits separated by single hyphens (`^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$`), matching directory name and `metadata.json` `"name"`, excluding Windows reserved names (`con`, `prn`, `aux`, `nul`) and case-insensitive collisions.
+- **Name**: lowercase letters/digits separated by single hyphens (`^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$`), matching directory name and `metadata.json` `"name"`, excluding Windows reserved device names (`con`, `prn`, `aux`, `nul`, `com1`–`com9`, `lpt1`–`lpt9`) and case-insensitive collisions.
 - **Ignored entries**: `.gitkeep`, `README.md`, and `_`-prefixed directories (e.g. `_draft/`).
 
 ## `metadata.json` schema

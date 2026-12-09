@@ -7,21 +7,37 @@
 # Exit 0 clean, 1 on any failed invariant. Requires bash, git, and Python 3.8+.
 set -uo pipefail
 
-usage() { sed -n '2,7p' "$0" | sed 's/^# \?//'; exit "${1:-0}"; }
+usage() { sed -n '2,7p' "$0" | sed 's/^# //; s/^#$//'; exit "${1:-0}"; }
 case "$#" in
   0) ;;
   1) case "$1" in -h|--help) usage 0 ;; *) usage 2 ;; esac ;;
   *) usage 2 ;;
 esac
 
-repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+repo="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 skill="$repo/skills/agent-scaffold"
 core="$skill/scripts/harness-core.py"
 fails=0
 fail() { printf 'FAIL: %s\n' "$*"; fails=$((fails + 1)); }
 
-[ -d "$skill" ] || { echo "agent-scaffold skill not present — nothing to check"; exit 0; }
-command -v python >/dev/null 2>&1 || fail "python unavailable (required by agent-scaffold)"
+[ -d "$skill" ] || { echo "agent-scaffold skill not present -- nothing to check"; exit 0; }
+
+PY=""
+for cand in "${PYTHON_BIN:-}" python python3; do
+  [ -n "$cand" ] || continue
+  if PYTHONUTF8=1 "$cand" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 8) else 1)' >/dev/null 2>&1; then
+    PY="$cand"
+    break
+  fi
+done
+if [ -z "$PY" ] && PYTHONUTF8=1 py -3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 8) else 1)' >/dev/null 2>&1; then
+  PY="py -3"
+fi
+[ -n "$PY" ] || { fail "python 3.8+ unavailable (required by agent-scaffold)"; exit 1; }
+run_py() {
+  # shellcheck disable=SC2086
+  PYTHONUTF8=1 PYTHONDONTWRITEBYTECODE=1 $PY "$@"
+}
 
 for entrypoint in \
   "$repo/scripts/e2e-agent-scaffold.sh" \
@@ -33,21 +49,21 @@ for entrypoint in \
   [ "$?" = 2 ] || fail "help masks an unknown option: ${entrypoint#"$repo"/}"
 done
 
-if ! python "$core" assets validate >/dev/null 2>&1; then
+if ! run_py "$core" assets validate >/dev/null 2>&1; then
   fail "managed-assets manifest is invalid or references a missing source"
 fi
 
 while IFS= read -r file; do
   bash -n "$file" 2>/dev/null || fail "bash syntax error: ${file#"$repo"/}"
   [ -n "$(tr -dc '\015' < "$file")" ] \
-    && fail "CRLF line endings — must be LF: ${file#"$repo"/}"
+    && fail "CRLF line endings -- must be LF: ${file#"$repo"/}"
 done < <(find "$skill" -type f -name '*.sh' -print)
 
 while IFS= read -r file; do
-  python -c 'import ast,sys; ast.parse(open(sys.argv[1], encoding="utf-8").read())' "$file" 2>/dev/null \
+  run_py -c 'import ast,sys; ast.parse(open(sys.argv[1], encoding="utf-8").read())' "$file" 2>/dev/null \
     || fail "python syntax error: ${file#"$repo"/}"
   [ -n "$(tr -dc '\015' < "$file")" ] \
-    && fail "CRLF line endings — must be LF: ${file#"$repo"/}"
+    && fail "CRLF line endings -- must be LF: ${file#"$repo"/}"
 done < <(find "$skill" -type f -name '*.py' -print)
 
 # Consumer runtime must ship zero Bash scripts.
@@ -65,17 +81,23 @@ check_exec_mode() {
   local rel="$1" label="$2"
   local mode
   mode="$(git -C "$repo" ls-files -s -- ":(literal)$rel" | awk 'NR==1{print $1}')"
-  if [ -n "$mode" ] && [ "$mode" != 100755 ]; then
-    fail "git mode is $mode, expected 100755: $rel ($label)"
+  if [ "$mode" != 100755 ]; then
+    fail "git mode is ${mode:-untracked}, expected 100755: $rel ($label)"
   fi
 }
 check_exec_mode "skills/agent-scaffold/agent-scaffold.sh" "entrypoint"
-while IFS=$'\t' read -r id source _target strategy executable; do
-  executable="${executable%$'\r'}"
-  [ "$strategy" = copy ] || continue
-  [ "$executable" = 1 ] || continue
-  check_exec_mode "skills/agent-scaffold/$source" "$id"
-done < <(python "$core" assets list)
+all_assets=""
+if ! all_assets="$(run_py "$core" assets list)"; then
+  fail "harness-core.py assets list failed"
+else
+  while IFS=$'\t' read -r id source _target strategy executable; do
+    [ -n "$id" ] || continue
+    executable="${executable%$'\r'}"
+    [ "$strategy" = copy ] || continue
+    [ "$executable" = 1 ] || continue
+    check_exec_mode "skills/agent-scaffold/$source" "$id"
+  done <<< "$all_assets"
+fi
 
 # Host-specific hook wiring invariants.
 claude_config="$skill/assets/host/claude.settings.json"
@@ -144,7 +166,7 @@ if grep -qF 'shutil.rmtree(path)' "$relink_runtime" >/dev/null 2>&1; then
   fail "relink-skills.py recursively removes an untrusted projection path"
 fi
 
-if grep -Eq '<init\|retrofit|\b(init|retrofit)\b.*Mode|Modes:.*(init|retrofit)' \
+if grep -Eq '<init\|retrofit|(^|[^[:alnum:]_])(init|retrofit)([^[:alnum:]_]|$).*Mode|Modes:.*(init|retrofit)' \
     "$skill/SKILL.md" "$skill/agent-scaffold.sh"; then
   fail "retired init/retrofit command surface remains"
 fi
@@ -155,18 +177,24 @@ grep -qE '\]\((\./)?CONTEXT\.md\)' "$repo/AGENTS.md" \
 
 # Dogfood parity via the single-process v2 verifier + exact copy check.
 if [ -d "$repo/.agents/tools" ]; then
-  while IFS=$'\t' read -r id source target strategy _executable; do
-    [ "$strategy" = copy ] || continue
-    installed="$repo/$target"
-    bundled="$skill/$source"
-    if [ ! -f "$installed" ]; then
-      fail "dogfood harness file missing: $target (run agent-scaffold upgrade)"
-    elif ! cmp -s "$bundled" "$installed"; then
-      fail "dogfood drift: $target differs from $source"
-    fi
-  done < <(python "$core" assets list --target "$repo")
+  dogfood_assets=""
+  if ! dogfood_assets="$(run_py "$core" assets list --target "$repo")"; then
+    fail "harness-core.py assets list --target failed"
+  else
+    while IFS=$'\t' read -r id source target strategy _executable; do
+      [ -n "$id" ] || continue
+      [ "$strategy" = copy ] || continue
+      installed="$repo/$target"
+      bundled="$skill/$source"
+      if [ ! -f "$installed" ]; then
+        fail "dogfood harness file missing: $target (run agent-scaffold upgrade)"
+      elif ! cmp -s "$bundled" "$installed"; then
+        fail "dogfood drift: $target differs from $source"
+      fi
+    done <<< "$dogfood_assets"
+  fi
 
-  if ! python "$core" verify --repo "$repo" >/dev/null 2>&1; then
+  if ! run_py "$core" verify --repo "$repo" >/dev/null 2>&1; then
     fail "dogfood repository failed 'harness-core.py verify' (run agent-scaffold upgrade)"
   fi
 fi

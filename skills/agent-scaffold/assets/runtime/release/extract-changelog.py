@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import stat
 import sys
 import tempfile
 from datetime import date
@@ -98,10 +99,11 @@ def write_notes(changelog: Path, exact_tag: str, output: Path) -> None:
         raise ExtractionError(f"notes output directory does not exist: {output.parent}")
     try:
         text = changelog.read_text(encoding="utf-8-sig")
-    except OSError as error:
+    except (OSError, UnicodeError) as error:
         raise ExtractionError(f"cannot read changelog {changelog}: {error}") from error
 
     notes = extract_notes(text, exact_tag)
+    mode = stat.S_IMODE(os.stat(output).st_mode) if output.is_file() else 0o644
     temporary_name: Optional[str] = None
     try:
         fd, temporary_name = tempfile.mkstemp(
@@ -111,6 +113,7 @@ def write_notes(changelog: Path, exact_tag: str, output: Path) -> None:
             handle.write(notes)
             handle.flush()
             os.fsync(handle.fileno())
+        os.chmod(temporary_name, mode)
         os.replace(temporary_name, output)
         temporary_name = None
     except OSError as error:
@@ -132,6 +135,13 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(errors="replace")
+            except (OSError, ValueError):
+                pass
     args = parse_args(argv)
     try:
         write_notes(args.changelog, args.tag, args.output)

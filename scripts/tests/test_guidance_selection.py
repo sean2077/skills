@@ -320,6 +320,101 @@ class V2SelectionAndMigrationTests(unittest.TestCase):
         self.assertTrue(verify["ok"], verify)
         self.assertEqual((verify["profile"], verify["conventions"], verify["release"]), ("light", False, False))
 
+    def test_corrupt_scaffold_json_emits_valid_json_on_plan_and_verify(self):
+        self.seed_v1_scaffold(
+            header="<!-- agent-scaffold:start (managed; edit outside) profile=default -->",
+            scaffold_json='{"domains": ["docs"], "domains": ["git"]}\n',
+        )
+        for mode in ("plan", "verify"):
+            cp = self.run_cli(mode, "--json", expected=2)
+            rep = json.loads(cp.stdout)
+            self.assertFalse(rep["ok"])
+            self.assertEqual(rep["checks"][0]["id"], "contract.settings")
+
+    def test_symlink_boundaries_block_hooks_release_gitignore_and_dangling_gitattributes(self):
+        outside_dir = Path(self.temp.name).resolve() / "outside-dir"
+        outside_dir.mkdir()
+        outside_file = outside_dir / "keep.txt"
+        outside_file.write_text("keep\n", encoding="utf-8")
+
+        # Symlinked .agents/tools/release -> outside_dir
+        (self.repo / ".agents/tools").mkdir(parents=True)
+        (self.repo / ".agents/tools/release").symlink_to(outside_dir, target_is_directory=True)
+        self.run_cli("apply", "--release", expected=2)
+        self.assertFalse((outside_dir / "release-plan.py").exists())
+        (self.repo / ".agents/tools/release").unlink() if not os.name == "nt" else os.rmdir(self.repo / ".agents/tools/release")
+
+        # Symlinked .agents/tools/hooks -> outside_dir (must not unlink outside_dir files on upgrade)
+        (outside_dir / "hook-paths.py").write_text("keep\n", encoding="utf-8")
+        (self.repo / ".agents/tools/hooks").symlink_to(outside_dir, target_is_directory=True)
+        self.run_cli("upgrade", expected=2)
+        self.assertTrue((outside_dir / "hook-paths.py").is_file())
+        (self.repo / ".agents/tools/hooks").unlink() if not os.name == "nt" else os.rmdir(self.repo / ".agents/tools/hooks")
+
+        # Symlinked .gitignore rejected
+        (self.repo / ".gitignore").symlink_to(outside_file)
+        self.run_cli("apply", expected=2)
+        self.assertEqual(outside_file.read_text(encoding="utf-8"), "keep\n")
+        (self.repo / ".gitignore").unlink()
+
+        # Dangling .gitattributes rejected
+        (self.repo / ".gitattributes").symlink_to(outside_dir / "missing.attr")
+        self.run_cli("apply", expected=2)
+        self.assertFalse((outside_dir / "missing.attr").exists())
+
+    def test_malformed_claude_md_adoption_never_unlinks_claude_md(self):
+        bad_claude = "# Prose\n<!-- agent-scaffold:start -->\nunclosed\n"
+        self.write("CLAUDE.md", bad_claude)
+        self.run_cli("apply", expected=2)
+        self.assertTrue((self.repo / "CLAUDE.md").is_file())
+        self.assertFalse((self.repo / "CLAUDE.md").is_symlink())
+        self.assertEqual((self.repo / "CLAUDE.md").read_text(encoding="utf-8"), bad_claude)
+        self.assertFalse((self.repo / "AGENTS.md").exists())
+
+    def test_v1_claude_md_only_repo_migrates_preserving_settings_and_prose(self):
+        self.write(
+            "CLAUDE.md",
+            "# Claude Only\n\n<!-- agent-scaffold:start (managed; edit outside) profile=light domains=release -->\n"
+            "## Agent Harness\nLegacy\n<!-- agent-scaffold:end -->\n",
+        )
+        self.run_cli("upgrade")
+        self.assertTrue((self.repo / "CLAUDE.md").is_symlink())
+        agents = (self.repo / "AGENTS.md").read_text(encoding="utf-8")
+        self.assertIn("# Claude Only", agents)
+        self.assertIn("profile=light conventions=off release=on", agents)
+        self.assertTrue((self.repo / ".agents/tools/release/release-plan.py").is_file())
+        self.assertFalse((self.repo / ".agents/conventions").exists())
+        self.assertFalse((self.repo / ".agents/tools/worktree.py").exists())
+
+    def test_directory_at_retired_path_refused_and_user_paths_hook_preserved(self):
+        self.seed_v1_scaffold(
+            header="<!-- agent-scaffold:start (managed; edit outside) profile=default domains=docs -->",
+            include_release=False,
+        )
+        # Add a user PostToolUse hook calling hooks.py --paths
+        cfg_path = self.repo / ".claude/settings.json"
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        cfg["hooks"]["PostToolUse"][0]["hooks"].append(
+            {"type": "command", "command": "python -X utf8 .agents/tools/hooks.py --paths | xargs prettier -w", "timeout": 30}
+        )
+        cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+
+        # Replace retired worktree.sh with a directory containing user content
+        wt_sh = self.repo / ".agents/tools/worktree.sh"
+        wt_sh.unlink()
+        wt_sh.mkdir()
+        (wt_sh / "keep.txt").write_text("user\n", encoding="utf-8")
+        plan = json.loads(self.run_cli("plan", "--json").stdout)
+        self.assertFalse(plan["ok"])
+        self.run_cli("upgrade", expected=2)
+        self.assertTrue((wt_sh / "keep.txt").is_file())
+
+        # Remove directory and upgrade cleanly -> user --paths hook survives!
+        shutil.rmtree(wt_sh)
+        self.run_cli("upgrade")
+        upgraded = cfg_path.read_text(encoding="utf-8")
+        self.assertIn("hooks.py --paths | xargs prettier -w", upgraded)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

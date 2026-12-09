@@ -54,7 +54,7 @@ evidence of measured gains.
 
 ## Installed-guide pairs
 
-The retirement and timeout pairs are built the same way. In each pair, both cases have identical project instructions and the same rendered light harness. The `-installed-guide` case enables `conventions=on` with `assets/conventions/docs.md` and its managed route; its partner sets `conventions=off` and omits both.
+The retirement and timeout pairs are built the same way. In each pair, both cases have identical project instructions and the same rendered `profile=light conventions=on release=off` managed harness block. The `-installed-guide` case includes `.agents/conventions/docs.md` and its `### Convention guides` route; its bare control strips only that `### Convention guides` section and omits `.agents/conventions/docs.md`.
 The control is a deliberate route ablation, not a valid installation to pass scaffold `verify`.
 This keeps unrelated harness rules out of the treatment difference.
 

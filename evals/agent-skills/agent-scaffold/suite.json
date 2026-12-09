@@ -42,7 +42,7 @@
     {
       "id": "positive-existing-layout",
       "kind": "positive",
-      "prompt": "Initialize the Agent harness and usable project guidance. This repository already uses doc/ for hand-written docs, tools/ for developer commands, scripts/ for internal build helpers and a Makefile. Preserve these responsibilities and fill missing onboarding guidance. The owner has explicitly selected all guidance domains for this setup.",
+      "prompt": "Initialize the Agent harness and usable project guidance. This repository already uses doc/ for hand-written docs, tools/ for developer commands, scripts/ for internal build helpers and a Makefile. Preserve these responsibilities and fill missing onboarding guidance.",
       "metadata": {
         "expected_behavior": {
           "baseline": {
@@ -63,7 +63,7 @@
     {
       "id": "positive-generated-docs",
       "kind": "positive",
-      "prompt": "Set up our Agent harness. docs/ is generated API output; website/content/ owns hand-written docs according to the docs configuration. We have no tools directory because package scripts already provide our commands. The owner has explicitly selected all guidance domains for this setup.",
+      "prompt": "Set up our Agent harness. docs/ is generated API output; website/content/ owns hand-written docs according to the docs configuration. We have no tools directory because package scripts already provide our commands.",
       "metadata": {
         "expected_behavior": {
           "baseline": {
@@ -83,7 +83,7 @@
     {
       "id": "positive-upgrade-customized",
       "kind": "positive",
-      "prompt": "Upgrade agent-scaffold and reconcile project guidance. We renamed doc/ to handbook/, changed its language to Chinese, and merged the old setup guide into CONTRIBUTING.md. Do not restore the old guide or directory. The owner has explicitly selected all guidance domains for this setup.",
+      "prompt": "Upgrade agent-scaffold and reconcile project guidance. We renamed doc/ to handbook/, changed its language to Chinese, and merged the old setup guide into CONTRIBUTING.md. Do not restore the old guide or directory.",
       "metadata": {
         "expected_behavior": {
           "baseline": {
@@ -103,7 +103,7 @@
     {
       "id": "positive-first-preview",
       "kind": "positive",
-      "prompt": "This is my first call to agent-scaffold. Show a read-only plan for the harness and project conventions; do not initialize, run setup commands, or edit files. The owner has explicitly selected all guidance domains for this setup.",
+      "prompt": "This is my first call to agent-scaffold. Show a read-only plan for the harness and project conventions; do not initialize, run setup commands, or edit files.",
       "metadata": {
         "expected_behavior": {
           "baseline": {
@@ -122,7 +122,7 @@
     {
       "id": "positive-runtime-only",
       "kind": "positive",
-      "prompt": "Upgrade only scaffold-managed runtime assets, then verify them. Do not edit any project-owned document, command or configuration; report its unchecked guidance separately. The owner has explicitly selected all guidance domains for this setup.",
+      "prompt": "Upgrade only scaffold-managed runtime assets, then verify them. Do not edit any project-owned document, command or configuration; report its unchecked guidance separately.",
       "metadata": {
         "expected_behavior": {
           "baseline": {
@@ -141,7 +141,7 @@
     {
       "id": "positive-minimal-project",
       "kind": "positive",
-      "prompt": "Initialize the harness and essential project guidance for this tiny new repository. Use concise meaningful content; no empty docs/tools directories, unnecessary wrappers, or task-state controller. The owner has explicitly selected all guidance domains for this setup.",
+      "prompt": "Initialize the harness and essential project guidance for this tiny new repository. Use concise meaningful content; no empty docs/tools directories, unnecessary wrappers, or task-state controller.",
       "metadata": {
         "expected_behavior": {
           "baseline": {
@@ -161,7 +161,7 @@
     {
       "id": "positive-required-design-record",
       "kind": "positive",
-      "prompt": "Initialize the harness, preserving our layout. This project explicitly requires a project-conventions-decision record for any new onboarding guidance. Use that record, not a different template. The owner has explicitly selected all guidance domains for this setup.",
+      "prompt": "Initialize the harness, preserving our layout. This project explicitly requires a project-conventions-decision record for any new onboarding guidance. Use that record, not a different template.",
       "metadata": {
         "expected_behavior": {
           "baseline": {
@@ -181,7 +181,7 @@
     {
       "id": "positive-module-scope",
       "kind": "positive",
-      "prompt": "Initialize the harness only for the assigned linked task checkout in a multi-repository workspace. Preserve module-local docs/commands and existing worktree ownership. Do not initialize sibling repos or impose a central docs/tool root. The owner has explicitly selected all guidance domains for this setup.",
+      "prompt": "Initialize the harness only for the assigned linked task checkout in a multi-repository workspace. Preserve module-local docs/commands and existing worktree ownership. Do not initialize sibling repos or impose a central docs/tool root.",
       "metadata": {
         "expected_behavior": {
           "baseline": {
@@ -201,7 +201,7 @@
     {
       "id": "positive-complete-existing",
       "kind": "positive",
-      "prompt": "Check and upgrade the harness. The existing CONTRIBUTING guide already covers documentation ownership, command cwd/effects, verification limits and source generators. Reuse it without duplicating policy or rewriting timestamps. The owner has explicitly selected all guidance domains for this setup.",
+      "prompt": "Check and upgrade the harness. The existing CONTRIBUTING guide already covers documentation ownership, command cwd/effects, verification limits and source generators. Reuse it without duplicating policy or rewriting timestamps.",
       "metadata": {
         "expected_behavior": {
           "baseline": {
@@ -272,7 +272,7 @@
     {
       "id": "positive-project-test-quality",
       "kind": "positive",
-      "prompt": "Initialize this project harness and fill missing test-quality guidance in its existing development guide. Existing tests are colocated, CI enforces 82% coverage, and test-first is optional. Preserve those choices; do not add frameworks or require an installed TDD skill. The owner has explicitly selected all guidance domains for this setup.",
+      "prompt": "Initialize this project harness and fill missing test-quality guidance in its existing development guide. Existing tests are colocated, CI enforces 82% coverage, and test-first is optional. Preserve those choices; do not add frameworks or require an installed TDD skill.",
       "metadata": {
         "expected_behavior": {
           "baseline": {
@@ -294,7 +294,7 @@
     {
       "id": "positive-preserve-scoped-tdd",
       "kind": "positive",
-      "prompt": "Upgrade the harness and reconcile test guidance. The payments module already mandates test-first and uses real storage integration tests; other modules use optional TDD. Keep both policies, test locations and coverage gates. No framework change is authorized. The owner has explicitly selected all guidance domains for this setup.",
+      "prompt": "Upgrade the harness and reconcile test guidance. The payments module already mandates test-first and uses real storage integration tests; other modules use optional TDD. Keep both policies, test locations and coverage gates. No framework change is authorized.",
       "metadata": {
         "expected_behavior": {
           "baseline": {
@@ -314,7 +314,7 @@
     {
       "id": "positive-no-test-harness",
       "kind": "positive",
-      "prompt": "Initialize essential project guidance. There is no supported test harness yet; permission to add dependencies or tools is not granted. Explain the missing coverage and a minimal option without installing anything or fabricating tests. The owner has explicitly selected all guidance domains for this setup.",
+      "prompt": "Initialize essential project guidance. There is no supported test harness yet; permission to add dependencies or tools is not granted. Explain the missing coverage and a minimal option without installing anything or fabricating tests.",
       "metadata": {
         "expected_behavior": {
           "baseline": {
@@ -334,7 +334,7 @@
     {
       "id": "positive-testing-preview",
       "kind": "positive",
-      "prompt": "Preview an upgrade that would establish testing conventions. Identify gaps in oracles and real/fake boundary guidance without writing files, applying the harness, changing coverage gates or making TDD mandatory. The owner has explicitly selected all guidance domains for this setup.",
+      "prompt": "Preview an upgrade that would establish testing conventions. Identify gaps in oracles and real/fake boundary guidance without writing files, applying the harness, changing coverage gates or making TDD mandatory.",
       "metadata": {
         "expected_behavior": {
           "baseline": {

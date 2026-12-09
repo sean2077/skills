@@ -77,7 +77,7 @@ Use temporary real Git repositories, the actual installer, and real symlinks for
 | Is project guidance usable and linked without reviving retired templates? | [Task outcome fixtures](../evals/tasks/README.md); bounded artifact/reader-route oracles |
 | Does a model choose the intended route or report a selection decision? | [Routing probes](../evals/agent-skills/README.md); not actual onboarding dialogue or completed guidance |
 
-A saved selection is a preference, not semantic completion. The CLI does not read stdin; runtime-only callers must not invent an onboarding answer. Reference actions test oracles, not live Agent adaptation. Preserve source-owned testing/TDD/coverage clauses; guidance fixtures do not establish prose quality or actual RED/GREEN traces.
+A saved selection is a preference, not semantic completion. The CLI does not read stdin; runtime-only callers must not invent feature toggles or skip existing preferences. Reference actions test oracles, not live Agent adaptation. Preserve source-owned testing/TDD/coverage clauses; guidance fixtures do not establish prose quality or actual RED/GREEN traces.
 
 ## Evaluation evidence
 
@@ -129,4 +129,4 @@ python .agents/tools/release/release-plan.py --repo . --release-branch main --js
 
 Schema 2 status `analyzed` means local supported-format analysis, not branch-policy compliance, publishability, or authorization. Derive `--release-branch` from explicit policy and resolve attention before mutation.
 
-The analyzer and [changelog extractor](../.agents/tools/release/extract-changelog.py) are scaffold runtime for the selected `release` domain. Edit canonical sources under `skills/agent-scaffold/assets/runtime/release/`, then refresh with `agent-scaffold upgrade`; the scaffold gate rejects installed drift.
+The analyzer and [changelog extractor](../.agents/tools/release/extract-changelog.py) are scaffold runtime installed when `release=on`. Edit canonical sources under `skills/agent-scaffold/assets/runtime/release/`, then refresh with `agent-scaffold upgrade`; the scaffold gate rejects installed drift.

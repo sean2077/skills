@@ -10,7 +10,6 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
-import os
 import re
 import sys
 from pathlib import Path
@@ -85,14 +84,18 @@ def _decode_yaml_scalar(gen, key: str, raw: str) -> Any:
     if key not in ("name", "description"):
         if raw.lower() in ("true", "false"):
             return raw.lower() == "true"
-        if re.fullmatch(r"-?[0-9]+", raw):
+        if re.fullmatch(r"-?(?:0|[1-9][0-9]*)", raw):
             return int(raw)
         if raw.startswith("[") and raw.endswith("]"):
             try:
                 parsed = json.loads(raw)
             except ValueError:
                 raise ValueError(f"unsupported Claude value for field '{key}'")
-            if not isinstance(parsed, list) or not parsed or any(not isinstance(x, str) or not x.strip() for x in parsed):
+            if (
+                not isinstance(parsed, list)
+                or not parsed
+                or any(not isinstance(x, str) or not x.strip() or gen.has_invalid_unicode(x) for x in parsed)
+            ):
                 raise ValueError(f"unsupported Claude value for field '{key}'")
             return parsed
     if _is_unsupported_yaml_plain(raw):
@@ -105,6 +108,7 @@ def _decode_yaml_scalar(gen, key: str, raw: str) -> Any:
 
 
 def parse_claude_agent(gen, text: str) -> Optional[Dict[str, Any]]:
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
     match = re.match(r"^---\n([\s\S]*?)\n---\n?([\s\S]*)$", text)
     if not match:
         return None
@@ -180,7 +184,61 @@ def _decode_toml_basic_string(gen, raw: str, key: str) -> str:
     return value
 
 
+def _parse_toml_string_array(gen, raw: str, key: str) -> List[str]:
+    inner = raw[1:-1].strip()
+    if not inner:
+        raise ValueError(f"unsupported Codex value for field '{key}'")
+    items: List[str] = []
+    i = 0
+    n = len(inner)
+    while i < n:
+        while i < n and inner[i] in " \t":
+            i += 1
+        if i >= n:
+            break
+        quote = inner[i]
+        if quote not in ('"', "'"):
+            raise ValueError(f"unsupported Codex value for field '{key}'")
+        j = i + 1
+        while j < n:
+            ch = inner[j]
+            if quote == '"' and ch == "\\":
+                j += 2
+                continue
+            if ch == quote:
+                break
+            j += 1
+        if j >= n or inner[j] != quote:
+            raise ValueError(f"unsupported Codex value for field '{key}'")
+        token = inner[i : j + 1]
+        if quote == '"':
+            val = _decode_toml_basic_string(gen, token, key)
+        else:
+            lit = token[1:-1]
+            if "'" in lit or gen.has_invalid_unicode(lit) or gen.has_forbidden_toml_raw(lit):
+                raise ValueError(f"unsupported Codex value for field '{key}'")
+            val = lit
+        if not val.strip():
+            raise ValueError(f"unsupported Codex value for field '{key}'")
+        items.append(val)
+        i = j + 1
+        while i < n and inner[i] in " \t":
+            i += 1
+        if i < n:
+            if inner[i] != ",":
+                raise ValueError(f"unsupported Codex value for field '{key}'")
+            i += 1
+            while i < n and inner[i] in " \t":
+                i += 1
+            if i >= n:
+                break
+    if not items:
+        raise ValueError(f"unsupported Codex value for field '{key}'")
+    return items
+
+
 def parse_codex_agent(gen, text: str) -> Dict[str, Any]:
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
     multiline = re.search(
         r"(?m)^developer_instructions\s*=\s*(?P<quote>'''|\"\"\")(?P<body>[\s\S]*?)(?P=quote)[ \t]*$",
         text,
@@ -227,16 +285,10 @@ def parse_codex_agent(gen, text: str) -> Dict[str, Any]:
             return inner
         if raw in ("true", "false"):
             return raw == "true"
-        if re.fullmatch(r"-?[0-9]+", raw):
+        if re.fullmatch(r"-?(?:0|[1-9][0-9]*)", raw):
             return int(raw)
         if raw.startswith("[") and raw.endswith("]"):
-            try:
-                arr = json.loads(raw)
-            except ValueError:
-                raise ValueError(f"unsupported Codex value for field '{key}'")
-            if not isinstance(arr, list) or not arr or any(not isinstance(x, str) or not x.strip() for x in arr):
-                raise ValueError(f"unsupported Codex value for field '{key}'")
-            return arr
+            return _parse_toml_string_array(gen, raw, key)
         raise ValueError(f"unsupported Codex value for field '{key}'")
 
     if "developer_instructions" not in values:
@@ -271,7 +323,7 @@ def prepare_imports(root: Path, gen=None) -> List[Tuple[Dict[str, Any], str, Lis
             text = gen.read_text(path)
             if gen.is_generated_projection(path, text):
                 continue
-            if (source_dir / name).is_dir():
+            if (source_dir / name).exists() or gen.is_reparse_or_symlink(source_dir / name):
                 raise SystemExit(
                     f"{gen.rel(root, path)}: hand-authored projection conflicts with existing "
                     f".agents/subagents/{name}; resolve or remove it before projection"
@@ -301,7 +353,7 @@ def prepare_imports(root: Path, gen=None) -> List[Tuple[Dict[str, Any], str, Lis
             gen.validate_agent_name(declared, gen.rel(root, path))
             if declared != name:
                 raise SystemExit(
-                    f"{gen.rel(root, path)} declares name '{declared}'; rename it to {name}{ext} before import"
+                    f"{gen.rel(root, path)} declares name '{declared}'; rename it to {declared}{ext} before import"
                 )
             if not str(parsed.get("description") or "").strip():
                 raise SystemExit(f"subagent '{name}': metadata.json needs a non-empty description")
@@ -350,23 +402,28 @@ def import_subagents(root: Path, *, preflight_only: bool = False, quiet: bool = 
             raise SystemExit(f"subagent names '{seen[folded]}' and '{name}' collide on case-insensitive filesystems")
         seen[folded] = name
 
+    adopted_paths = {path for _c, _o, paths in prepared for path in paths}
+    combined = list(existing) + [c for c, _, _ in prepared]
+    # Full render + projection target + stale conflict preflight BEFORE any write.
+    gen.plan_projections(root, combined, adopted_paths=adopted_paths, check_conflicts=True)
+
     if preflight_only:
         if not quiet:
             print("import-subagents --preflight: deterministic subagent conflicts checked; no files written")
         return 0
 
-    adopted_paths = {path for _c, _o, paths in prepared for path in paths}
     source_dir = root / ".agents" / "subagents"
     for candidate, origin, _paths in prepared:
         dest = source_dir / candidate["name"]
         dest.mkdir(parents=True, exist_ok=True)
         gen.write_text(dest / "metadata.json", json.dumps(candidate["meta"], indent=2, ensure_ascii=False) + "\n")
         gen.write_text(dest / "instructions.md", candidate["instructions"])
-        print(f"adopted {candidate['name']} -> {gen.rel(root, dest)} (from {origin})")
+        if not quiet:
+            print(f"adopted {candidate['name']} -> {gen.rel(root, dest)} (from {origin})")
 
-    if prepared:
+    if prepared and not quiet:
         print(f"import-subagents: adopted {len(prepared)} hand-authored subagent(s)")
-    return gen.run(root, check=False, adopted_paths=adopted_paths)
+    return gen.run(root, check=False, quiet=quiet, adopted_paths=adopted_paths)
 
 
 def main(argv: Sequence[str]) -> int:

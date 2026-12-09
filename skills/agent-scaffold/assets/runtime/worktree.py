@@ -21,6 +21,7 @@ Exit codes: 0 = ok, 2 = refused/failed, 3 = unregistered cleanup pending.
 
 from __future__ import annotations
 
+import argparse
 import os
 import re
 import shlex
@@ -30,13 +31,14 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 
 BRANCH_TYPES = frozenset(
     {"feat", "fix", "docs", "chore", "refactor", "perf", "test", "build", "ci", "style"}
 )
 NAME_RE = re.compile(r"^[a-z][a-z0-9-]{1,46}[a-z0-9]$")
+GIT_ENV_STRIP = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_PREFIX")
 
 
 class WorktreeError(RuntimeError):
@@ -79,6 +81,8 @@ def run_git(
     extra_env: Optional[Dict[str, str]] = None,
 ) -> subprocess.CompletedProcess:
     env = os.environ.copy()
+    for key in GIT_ENV_STRIP:
+        env.pop(key, None)
     if extra_env:
         env.update(extra_env)
     kwargs: Dict[str, object] = {
@@ -108,7 +112,12 @@ def resolve_repo_anchors() -> Tuple[Path, Path, str]:
         run_git(helper_repo, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip()
     )
     common_canon = identity(str(common_git))
-    return common_git.parent, common_git, common_canon
+    primary_root = common_git.parent
+    for wt_path, _branch, is_bare in registered_worktrees(helper_repo):
+        if not is_bare:
+            primary_root = Path(wt_path)
+            break
+    return primary_root, common_git, common_canon
 
 
 def retry_config() -> Tuple[int, int]:
@@ -192,34 +201,38 @@ def inspect_removal_path(mode: str, raw_target: str, root: Path, caller: str) ->
     return target.replace("\\", "/") if os.name == "nt" else target
 
 
-def registered_worktrees(root: Path) -> List[Tuple[str, Optional[str]]]:
+def registered_worktrees(root: Path) -> List[Tuple[str, Optional[str], bool]]:
     completed = run_git(root, "worktree", "list", "--porcelain", "-z", capture_bytes=True)
-    entries: List[Tuple[str, Optional[str]]] = []
+    entries: List[Tuple[str, Optional[str], bool]] = []
     current_path: Optional[str] = None
     current_branch: Optional[str] = None
+    current_bare = False
     for field in completed.stdout.split(b"\0"):
         if not field:
             if current_path is not None:
-                entries.append((current_path, current_branch))
+                entries.append((current_path, current_branch, current_bare))
                 current_path = None
                 current_branch = None
+                current_bare = False
         elif field.startswith(b"worktree "):
             current_path = os.fsdecode(field[len(b"worktree ") :])
         elif field.startswith(b"branch "):
             current_branch = os.fsdecode(field[len(b"branch ") :])
+        elif field == b"bare":
+            current_bare = True
     if current_path is not None:
-        entries.append((current_path, current_branch))
+        entries.append((current_path, current_branch, current_bare))
     return entries
 
 
 def worktree_is_registered(root: Path, target: str) -> bool:
     want = identity(target)
-    return any(identity(path) == want for path, _branch in registered_worktrees(root))
+    return any(identity(path) == want for path, _branch, _bare in registered_worktrees(root))
 
 
 def worktree_dir_for_branch(root: Path, branch: str) -> Optional[Path]:
     want = f"refs/heads/{branch}"
-    for path, ref in registered_worktrees(root):
+    for path, ref, _bare in registered_worktrees(root):
         if ref == want:
             return Path(path)
     return None
@@ -266,25 +279,55 @@ def repoint_submodules(root: Path, common_git: Path, wt: Path) -> None:
         sub = parts[1].strip()
         sub_git = wt / sub / ".git"
         mod_dir = common_git / "modules" / sub
-        if sub_git.exists() and mod_dir.is_dir():
-            sub_git.write_text(f"gitdir: {mod_dir.as_posix()}\n", encoding="utf-8")
+        if sub_git.is_file() and not sub_git.is_symlink() and mod_dir.is_dir():
+            with sub_git.open("w", encoding="utf-8", newline="\n") as handle:
+                handle.write(f"gitdir: {mod_dir.as_posix()}\n")
 
 
 def _hardlink_tree(src: Path, dst: Path) -> bool:
     used_copy = False
     for current, dirs, files in os.walk(src):
-        rel = Path(current).relative_to(src)
+        cur_path = Path(current)
+        rel = cur_path.relative_to(src)
         target_dir = dst / rel
         target_dir.mkdir(parents=True, exist_ok=True)
+        kept_dirs: List[str] = []
         for name in dirs:
-            (target_dir / name).mkdir(exist_ok=True)
+            src_dir = cur_path / name
+            dst_dir = target_dir / name
+            try:
+                st = os.lstat(src_dir)
+            except OSError:
+                continue
+            if is_reparse_or_symlink(st):
+                if stat.S_ISLNK(st.st_mode):
+                    try:
+                        os.symlink(os.readlink(src_dir), dst_dir, target_is_directory=True)
+                    except OSError:
+                        used_copy = True
+                else:
+                    used_copy = True
+                continue
+            dst_dir.mkdir(exist_ok=True)
+            kept_dirs.append(name)
+        dirs[:] = kept_dirs
         for name in files:
-            src_file = Path(current) / name
+            src_file = cur_path / name
             dst_file = target_dir / name
+            try:
+                st = os.lstat(src_file)
+            except OSError:
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                try:
+                    os.symlink(os.readlink(src_file), dst_file)
+                except OSError:
+                    used_copy = True
+                continue
             try:
                 os.link(src_file, dst_file)
             except OSError:
-                shutil.copy2(src_file, dst_file)
+                shutil.copy2(src_file, dst_file, follow_symlinks=False)
                 used_copy = True
     return not used_copy
 
@@ -293,15 +336,30 @@ def share_dirs(root: Path, common_git: Path, wt: Path) -> None:
     raw = os.environ.get("WORKTREE_SHARE", "").strip()
     if raw:
         root_real = root.resolve()
-        for entry in shlex.split(raw):
+        try:
+            tokens = shlex.split(raw, posix=(os.name != "nt"))
+        except ValueError as exc:
+            log(f"WARN: could not parse WORKTREE_SHARE ({exc}), skipping")
+            tokens = []
+        for token in tokens:
+            entry = (
+                token[1:-1]
+                if os.name == "nt" and len(token) >= 2 and token[0] == token[-1] and token[0] in ("'", '"')
+                else token
+            )
             rel = Path(entry)
             if rel.is_absolute() or ".." in rel.parts:
                 log(f"WARN: skipping unsafe share dir '{entry}'")
                 continue
             src = root / rel
             dst = wt / rel
-            if not src.is_dir() or src.is_symlink():
+            try:
+                src_stat = os.lstat(src)
+            except OSError:
                 log(f"WARN: share dir '{entry}' not found, skipping")
+                continue
+            if is_reparse_or_symlink(src_stat) or not stat.S_ISDIR(src_stat.st_mode):
+                log(f"WARN: share dir '{entry}' not found or not a plain directory, skipping")
                 continue
             try:
                 src.resolve().relative_to(root_real)
@@ -311,7 +369,7 @@ def share_dirs(root: Path, common_git: Path, wt: Path) -> None:
             if run_git(root, "ls-files", "--error-unmatch", "--", entry, check=False).returncode == 0:
                 log(f"WARN: share dir '{entry}' is tracked by git, skipping")
                 continue
-            if dst.exists() or dst.is_symlink():
+            if os.path.lexists(dst):
                 log(f"WARN: '{entry}' already present in worktree, skipping share")
                 continue
             if _hardlink_tree(src, dst):
@@ -380,9 +438,10 @@ def remove_registered_worktree(root: Path, wt: str, caller: str, *, force: bool 
                     "attempt; refusing force removal. Worktree and branch kept"
                 )
         if attempt >= retries:
+            suffix = "" if force else "; refusing force removal"
             raise WorktreeError(
-                f"worktree removal failed after {attempt + 1} attempts and '{wt}' remains registered; "
-                "refusing force removal.\nClose processes whose current directory or open files "
+                f"worktree removal failed after {attempt + 1} attempts and '{wt}' remains registered{suffix}.\n"
+                "Close processes whose current directory or open files "
                 "are under it, then retry from a stable worktree. Worktree and branch kept"
             )
         log(f"worktree removal is blocked; retrying {attempt + 1}/{retries} in {delay}s: {wt}")
@@ -398,7 +457,10 @@ def remove_registered_worktree(root: Path, wt: str, caller: str, *, force: bool 
         "CLEANUP PENDING: worktree is unregistered but its directory remains; "
         "any local branch is kept. Any completed merge/push is unchanged."
     )
-    log("release the owning shell/Agent, then retry from a stable checkout:")
+    if rc == 2:
+        log("inspect or remove remaining files in the residual directory, then retry from a stable checkout:")
+    else:
+        log("release the owning shell/Agent, then retry from a stable checkout:")
     try:
         inspect_removal_path("cleanup", wt, root, caller)
         log(f'  python "{root.as_posix()}/.agents/tools/worktree.py" cleanup --dir "{wt}"')
@@ -408,7 +470,11 @@ def remove_registered_worktree(root: Path, wt: str, caller: str, *, force: bool 
 
 
 def validate_linked_worktree(root: Path, common_canon: str, raw_dir: str, caller: str, verb: str) -> str:
-    wt = run_git(Path(raw_dir), "rev-parse", "--show-toplevel").stdout.strip()
+    normalized = os.path.normpath(raw_dir)
+    plain_directory(normalized)
+    wt = run_git(Path(normalized), "rev-parse", "--show-toplevel").stdout.strip()
+    if identity(normalized) != identity(wt):
+        raise WorktreeError(f"--dir must be an exact worktree root, not a subdirectory: {raw_dir}")
     wt_common = identity(
         run_git(Path(wt), "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip()
     )
@@ -425,30 +491,33 @@ def validate_linked_worktree(root: Path, common_canon: str, raw_dir: str, caller
     return wt
 
 
+class _WorktreeParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:  # type: ignore[override]
+        raise WorktreeError(message)
+
+
+class _SingleOption(argparse.Action):
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Any,
+        option_string: Optional[str] = None,
+    ) -> None:
+        if getattr(namespace, self.dest, None) is not None:
+            raise WorktreeError(f"duplicate option {option_string}")
+        setattr(namespace, self.dest, values)
+
+
 def cmd_new(root: Path, common_git: Path, args: Sequence[str]) -> int:
-    name = ""
-    branch_type = "feat"
-    trunk = ""
-    i = 0
-    while i < len(args):
-        arg = args[i]
-        if arg == "--type":
-            if i + 1 >= len(args):
-                raise WorktreeError(f"--type requires one of: {'|'.join(sorted(BRANCH_TYPES))}")
-            branch_type = args[i + 1]
-            i += 2
-        elif arg == "--trunk":
-            if i + 1 >= len(args):
-                raise WorktreeError("--trunk requires a branch")
-            trunk = args[i + 1]
-            i += 2
-        elif arg.startswith("-"):
-            raise WorktreeError(f"unknown flag: {arg}")
-        else:
-            if name:
-                raise WorktreeError("only one <name> accepted")
-            name = arg
-            i += 1
+    parser = _WorktreeParser(prog="worktree new", add_help=False)
+    parser.add_argument("name", help="lowercase kebab-case worktree name")
+    parser.add_argument("--type", dest="branch_type", action=_SingleOption, default=None)
+    parser.add_argument("--trunk", action=_SingleOption, default=None)
+    ns = parser.parse_args(list(args))
+    name = ns.name
+    branch_type = ns.branch_type or "feat"
+    trunk = ns.trunk or ""
     if not NAME_RE.fullmatch(name):
         raise WorktreeError(f"name must be lowercase kebab-case, 3-48 chars (got: {name or '<empty>'})")
     if branch_type not in BRANCH_TYPES:
@@ -458,7 +527,7 @@ def cmd_new(root: Path, common_git: Path, args: Sequence[str]) -> int:
         raise WorktreeError(f"no local trunk branch '{trunk}'")
     branch = f"{branch_type}/{name}"
     wt_dir = root / ".worktrees" / name
-    if wt_dir.exists() or wt_dir.is_symlink():
+    if os.path.lexists(wt_dir):
         raise WorktreeError(f"already exists: {wt_dir}")
     ensure_worktrees_ignored(root, common_git)
     run_git(root, "worktree", "add", str(wt_dir), "-b", branch, trunk)
@@ -473,15 +542,16 @@ def cmd_new(root: Path, common_git: Path, args: Sequence[str]) -> int:
 
 
 def cmd_release(root: Path, common_git: Path, args: Sequence[str]) -> int:
-    if len(args) != 1 or args[0].startswith("-"):
-        raise WorktreeError("usage: release <ref>")
-    ref = args[0]
+    parser = _WorktreeParser(prog="worktree release", add_help=False)
+    parser.add_argument("ref")
+    ns = parser.parse_args(list(args))
+    ref = ns.ref
     resolved = run_git(root, "rev-parse", "-q", "--verify", ref).stdout.strip()
     commit = run_git(root, "rev-parse", "-q", "--verify", f"{resolved}^{{commit}}").stdout.strip()
     short = run_git(root, "rev-parse", "--short=12", commit).stdout.strip()
     safe = re.sub(r"-+", "-", re.sub(r"[^A-Za-z0-9._-]", "-", ref)).strip("-")[:40] or "ref"
     wt_dir = root / ".worktrees" / f"release-{safe}-{short}"
-    if wt_dir.exists() or wt_dir.is_symlink():
+    if os.path.lexists(wt_dir):
         raise WorktreeError(f"already exists: {wt_dir}")
     ensure_worktrees_ignored(root, common_git)
     run_git(root, "worktree", "add", "--detach", str(wt_dir), commit)
@@ -489,27 +559,18 @@ def cmd_release(root: Path, common_git: Path, args: Sequence[str]) -> int:
     wt_posix = wt_dir.as_posix()
     root_posix = root.as_posix()
     log(
-        f'ready: {wt_posix}  (detached @ {ref}) — when packaging is done: '
+        f'ready: {wt_posix}  (detached @ {ref}) -- when packaging is done: '
         f'cd "{root_posix}" && python "{root_posix}/.agents/tools/worktree.py" done --dir "{wt_posix}"'
     )
     return 0
 
 
 def cmd_cleanup(root: Path, args: Sequence[str], caller: str) -> int:
-    wt = ""
-    i = 0
-    while i < len(args):
-        if args[i] == "--dir":
-            if i + 1 >= len(args) or wt:
-                raise WorktreeError("cleanup requires one --dir <absolute-wt>")
-            wt = args[i + 1]
-            i += 2
-        else:
-            raise WorktreeError(f"unknown cleanup argument: {args[i]}")
-    if not wt:
-        raise WorktreeError("cleanup requires --dir <absolute-wt>")
+    parser = _WorktreeParser(prog="worktree cleanup", add_help=False)
+    parser.add_argument("--dir", dest="wt", action=_SingleOption, required=True)
+    ns = parser.parse_args(list(args))
     retry_config()
-    resolved = inspect_removal_path("cleanup", wt, root, caller)
+    resolved = inspect_removal_path("cleanup", ns.wt, root, caller)
     os.chdir(str(root))
     rc = remove_unregistered_directory(root, resolved, caller)
     if rc != 0:
@@ -519,30 +580,14 @@ def cmd_cleanup(root: Path, args: Sequence[str], caller: str) -> int:
 
 
 def cmd_remove(root: Path, common_canon: str, args: Sequence[str], caller: str) -> int:
-    wt_arg = ""
-    delete_branch = False
-    force = False
-    i = 0
-    while i < len(args):
-        arg = args[i]
-        if arg == "--dir":
-            if i + 1 >= len(args) or wt_arg:
-                raise WorktreeError("remove requires one --dir <worktree-path>")
-            wt_arg = args[i + 1]
-            i += 2
-        elif arg == "--delete-branch":
-            delete_branch = True
-            i += 1
-        elif arg == "--force":
-            force = True
-            i += 1
-        else:
-            raise WorktreeError(f"unknown flag: {arg}")
-    if not wt_arg:
-        raise WorktreeError("remove requires --dir <worktree-path>")
+    parser = _WorktreeParser(prog="worktree remove", add_help=False)
+    parser.add_argument("--dir", dest="wt", action=_SingleOption, required=True)
+    parser.add_argument("--delete-branch", action="store_true")
+    parser.add_argument("--force", action="store_true")
+    ns = parser.parse_args(list(args))
     retry_config()
-    wt = validate_linked_worktree(root, common_canon, wt_arg, caller, "remove")
-    if not force:
+    wt = validate_linked_worktree(root, common_canon, ns.wt, caller, "remove")
+    if not ns.force:
         dirty = run_git(Path(wt), "status", "--porcelain").stdout.strip()
         if dirty:
             preview = "\n".join(run_git(Path(wt), "status", "--short").stdout.splitlines()[:10])
@@ -550,11 +595,11 @@ def cmd_remove(root: Path, common_canon: str, args: Sequence[str], caller: str) 
     branch_cp = run_git(Path(wt), "symbolic-ref", "--short", "-q", "HEAD", check=False)
     branch = branch_cp.stdout.strip() if branch_cp.returncode == 0 else ""
     os.chdir(str(root))
-    rc = remove_registered_worktree(root, wt, caller, force=force)
+    rc = remove_registered_worktree(root, wt, caller, force=ns.force)
     if rc != 0:
         return rc
-    if delete_branch and branch:
-        flag = "-D" if force else "-d"
+    if ns.delete_branch and branch:
+        flag = "-D" if ns.force else "-d"
         res = run_git(root, "branch", flag, branch, check=False)
         if res.returncode != 0:
             log(f"WARN: branch {branch} kept ({res.stderr.strip() or 'not merged'})")
@@ -564,43 +609,19 @@ def cmd_remove(root: Path, common_canon: str, args: Sequence[str], caller: str) 
 
 
 def cmd_done(root: Path, common_canon: str, args: Sequence[str], caller: str) -> int:
-    wt_arg = ""
-    trunk = ""
-    message = ""
-    push = True
-    keep_branch = False
-    i = 0
-    while i < len(args):
-        arg = args[i]
-        if arg == "--dir":
-            if i + 1 >= len(args):
-                raise WorktreeError("--dir requires a worktree path")
-            wt_arg = args[i + 1]
-            i += 2
-        elif arg == "--trunk":
-            if i + 1 >= len(args):
-                raise WorktreeError("--trunk requires a branch")
-            trunk = args[i + 1]
-            i += 2
-        elif arg == "--message":
-            if i + 1 >= len(args):
-                raise WorktreeError("--message requires text")
-            message = args[i + 1]
-            i += 2
-        elif arg == "--no-push":
-            push = False
-            i += 1
-        elif arg == "--keep-branch":
-            keep_branch = True
-            i += 1
-        else:
-            raise WorktreeError(f"unknown flag: {arg}")
-    if not wt_arg:
-        raise WorktreeError(
-            "done requires --dir <worktree-path> run from outside the target worktree"
-        )
+    parser = _WorktreeParser(prog="worktree done", add_help=False)
+    parser.add_argument("--dir", dest="wt", action=_SingleOption, required=True)
+    parser.add_argument("--trunk", action=_SingleOption, default=None)
+    parser.add_argument("--message", action=_SingleOption, default=None)
+    parser.add_argument("--no-push", action="store_true")
+    parser.add_argument("--keep-branch", action="store_true")
+    ns = parser.parse_args(list(args))
+    trunk = ns.trunk or ""
+    message = ns.message or ""
+    push = not ns.no_push
+    keep_branch = ns.keep_branch
     retry_config()
-    wt = validate_linked_worktree(root, common_canon, wt_arg, caller, "done")
+    wt = validate_linked_worktree(root, common_canon, ns.wt, caller, "done")
     dirty = run_git(Path(wt), "status", "--porcelain").stdout.strip()
     if dirty:
         preview = "\n".join(run_git(Path(wt), "status", "--short").stdout.splitlines()[:10])
@@ -651,13 +672,15 @@ def cmd_done(root: Path, common_canon: str, args: Sequence[str], caller: str) ->
         if res.returncode != 0:
             keep_flag = " --keep-branch" if keep_branch else ""
             pd_posix = trunk_dir.as_posix()
+            detail = (res.stderr.strip() or res.stdout.strip())
+            detail_line = f"\nGit output: {detail}" if detail else ""
             raise WorktreeError(
-                f"push rejected (remote moved?); worktree and branch kept.\n"
+                f"push failed (remote moved, auth, or hook rejected); worktree and branch kept.{detail_line}\n"
                 f"Resolve {remote}/{trunk} in the trunk worktree, then retry:\n"
                 f'  git -C "{pd_posix}" fetch {remote}\n'
                 f'  git -C "{pd_posix}" merge {remote}/{trunk}\n'
                 f'  python "{pd_posix}/.agents/tools/worktree.py" done --dir "{wt}" --trunk "{trunk}"{keep_flag}\n'
-                "Never force-push from here — that is the user's call."
+                "Never force-push from here -- that is the user's call."
             )
         log(f"pushed {trunk} -> {remote}")
     else:
@@ -676,6 +699,13 @@ def cmd_done(root: Path, common_canon: str, args: Sequence[str], caller: str) ->
 
 
 def main(argv: Sequence[str]) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(errors="replace")
+            except (OSError, ValueError):
+                pass
     if not argv:
         print(__doc__.strip(), file=sys.stderr)
         return 2

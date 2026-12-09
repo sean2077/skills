@@ -19,7 +19,7 @@ Both hosts invoke `.agents/tools/hooks.py` directly via `python -X utf8` (zero B
 
 ## Host trust & critical traps
 
-1. **Literal `python` on `PATH` (`prerequisite.hook-python`)**: host hook commands call literal `python`, whereas `agent-scaffold.sh` falls back to `python3`/`py -3`. On Linux/macOS without `python` on `PATH` (e.g., missing `python-is-python3`), hooks exit `127`. **Claude Code treats exit `127` as non-blocking (fail-open)**, silently disabling the primary-worktree guard. Always verify `prerequisite.hook-python` passes in `doctor`/`verify`.
+1. **Literal `python` on `PATH` (`prerequisite.hook-python`)**: host hook commands call literal `python`, whereas `agent-scaffold.sh` falls back to `python3`/`py -3`. On Linux/macOS without `python` on `PATH` (e.g., missing `python-is-python3`), hooks exit `127`; on Windows, the Microsoft Store `WindowsApps\python.exe` stub can shadow a real Python install and exit `9009`. **Claude Code treats non-`2` hook failures (including `127`/`9009`) as non-blocking (fail-open)**, silently disabling the primary-worktree guard. Always verify `prerequisite.hook-python` passes in `doctor`/`verify` (on Windows, disable the App Execution Alias or place real Python earlier on `PATH`).
 2. **Codex two-gate trust**: project `.codex/` config loads only when the project is trusted in `~/.codex/config.toml`, and project hooks require `/hooks` approval per command hash. Re-approve `/hooks` after `agent-scaffold upgrade` changes a hook command.
 3. **Unsupported payload / oversized input**: `hooks.py` caps stdin at 16 MiB and fails closed (exit `2`) on malformed `--guard` payloads while skipping `--budget` advisories cleanly.
 

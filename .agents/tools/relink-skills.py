@@ -22,10 +22,21 @@ from typing import List, Optional, Sequence, Tuple
 
 
 SKILL_DIRECTORIES = (".agents", ".agents/skills", ".claude", ".claude/skills")
+GIT_ENV_STRIP = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_PREFIX")
 
 
 class ContractError(RuntimeError):
     """A host preflight or symlink projection invariant failed."""
+
+
+def configure_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(errors="replace")
+            except (OSError, ValueError):
+                pass
 
 
 def native_target(target: str) -> str:
@@ -37,16 +48,39 @@ def read_target(link: Path) -> str:
     return target.replace("\\", "/") if os.name == "nt" else target
 
 
+def unlink_entry(path: Path) -> None:
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        return
+    except PermissionError:
+        if os.name == "nt" and path.is_symlink():
+            try:
+                os.rmdir(path)
+                return
+            except FileNotFoundError:
+                return
+        raise
+
+
 def git(repo: Path, *args: str) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        ["git", "-C", str(repo), *args],
-        check=False,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
+    env = os.environ.copy()
+    for key in GIT_ENV_STRIP:
+        env.pop(key, None)
+    git_bin = shutil.which("git", path=env.get("PATH")) or "git"
+    try:
+        return subprocess.run(
+            [git_bin, "-C", str(repo), *args],
+            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+        )
+    except OSError as exc:
+        raise ContractError(f"git command failed: {exc}") from exc
 
 
 def effective_symlink_config(repo: Path) -> Tuple[str, str]:
@@ -121,8 +155,8 @@ def doctor(repo: Path) -> None:
     finally:
         for link in (file_link, dir_link):
             try:
-                link.unlink()
-            except FileNotFoundError:
+                unlink_entry(link)
+            except OSError:
                 pass
         shutil.rmtree(probe_root, ignore_errors=True)
 
@@ -137,7 +171,12 @@ def is_placeholder(link: Path, target: str) -> bool:
 
 
 def managed_skill_target(value: str) -> bool:
-    return value.replace("\\", "/").startswith("../../.agents/skills/")
+    normalized = value.replace("\\", "/")
+    prefix = "../../.agents/skills/"
+    if not normalized.startswith(prefix):
+        return False
+    rest = normalized[len(prefix) :].rstrip("/")
+    return bool(rest) and "/" not in rest and rest not in (".", "..")
 
 
 def skill_sources(repo: Path) -> List[Path]:
@@ -176,16 +215,47 @@ def validate_destination(link: Path, target: str) -> str:
     )
 
 
+def _replace_symlink(temp_link: Path, link: Path, is_dir_link: bool) -> None:
+    try:
+        os.replace(temp_link, link)
+        return
+    except OSError:
+        if os.name != "nt" or not os.path.lexists(link):
+            raise
+    backup: Optional[Path] = None
+    for _ in range(32):
+        candidate = link.with_name(f".{link.name}.agent-scaffold-old-{secrets.token_hex(8)}")
+        if not os.path.lexists(candidate):
+            backup = candidate
+            break
+    if backup is None:
+        raise ContractError(f"could not allocate a unique backup path while replacing {link}")
+    os.replace(link, backup)
+    try:
+        os.replace(temp_link, link)
+    except OSError:
+        try:
+            os.replace(backup, link)
+        except OSError:
+            pass
+        raise
+    try:
+        unlink_entry(backup)
+    except OSError:
+        pass
+
+
 def create_relative_link(link: Path, resolved_target: Path, target: str, action: str) -> bool:
     if action == "present":
         return False
     link.parent.mkdir(parents=True, exist_ok=True)
+    is_dir_link = resolved_target.is_dir()
     temp_link: Optional[Path] = None
     temp_identity: Optional[Tuple[int, int]] = None
     for _ in range(32):
         candidate = link.with_name(f".{link.name}.agent-scaffold-link-{secrets.token_hex(8)}")
         try:
-            os.symlink(native_target(target), candidate, target_is_directory=resolved_target.is_dir())
+            os.symlink(native_target(target), candidate, target_is_directory=is_dir_link)
         except FileExistsError:
             continue
         st = os.lstat(candidate)
@@ -196,25 +266,26 @@ def create_relative_link(link: Path, resolved_target: Path, target: str, action:
     try:
         if not temp_link.is_symlink() or read_target(temp_link) != target:
             raise ContractError(f"failed to materialize a real symlink for {link}")
-        os.replace(temp_link, link)
+        _replace_symlink(temp_link, link, is_dir_link)
     except OSError as exc:
         raise ContractError(f"could not atomically replace projection {link}: {exc}") from exc
     finally:
         try:
             current = os.lstat(temp_link)
             if stat.S_ISLNK(current.st_mode) and (current.st_dev, current.st_ino) == temp_identity:
-                temp_link.unlink()
-        except FileNotFoundError:
+                unlink_entry(temp_link)
+        except OSError:
             pass
     if not link.is_symlink() or read_target(link) != target or not link.exists():
         raise ContractError(f"projection verification failed after creating {link} -> {target}")
     return True
 
 
-def sync_skills(repo: Path) -> int:
+def sync_skills(repo: Path, *, skip_doctor: bool = False) -> int:
     for rel in SKILL_DIRECTORIES:
         require_real_directory(within_repo(repo, rel))
-    doctor(repo)
+    if not skip_doctor:
+        doctor(repo)
     sources = skill_sources(repo)
     vendor = within_repo(repo, ".claude/skills")
     planned = [(vendor / src.name, src, f"../../.agents/skills/{src.name}", validate_destination(vendor / src.name, f"../../.agents/skills/{src.name}")) for src in sources]
@@ -228,7 +299,7 @@ def sync_skills(repo: Path) -> int:
                     stale.append(link)
 
     for link in stale:
-        link.unlink()
+        unlink_entry(link)
     made = 0
     materialized = 0
     for link, src, target, action in planned:
@@ -237,10 +308,25 @@ def sync_skills(repo: Path) -> int:
             if action == "materialize-placeholder":
                 materialized += 1
     print(
-        f"relink: {len(sources)} skills · {made} link(s) (re)created · "
-        f"{len(stale)} stale pruned · {materialized} target-text placeholder(s) materialized"
+        f"relink: {len(sources)} skills; {made} link(s) (re)created; "
+        f"{len(stale)} stale pruned; {materialized} target-text placeholder(s) materialized"
     )
     return 0
+
+
+def _index_modes(repo: Path, prefix: str) -> dict:
+    cp = git(repo, "ls-files", "--stage", "-z", "--", prefix)
+    if cp.returncode != 0:
+        raise ContractError(f"git ls-files --stage failed: {cp.stderr.strip() or cp.stdout.strip()}")
+    modes = {}
+    for entry in cp.stdout.split("\0"):
+        if not entry or "\t" not in entry:
+            continue
+        meta, path = entry.split("\t", 1)
+        tokens = meta.split()
+        if tokens:
+            modes[path] = tokens[0]
+    return modes
 
 
 def check_skills(repo: Path) -> int:
@@ -249,6 +335,7 @@ def check_skills(repo: Path) -> int:
     sources = skill_sources(repo)
     vendor = within_repo(repo, ".claude/skills")
     names = {src.name for src in sources}
+    index_modes = _index_modes(repo, ".claude/skills")
     failures: List[str] = []
     for src in sources:
         rel = f".claude/skills/{src.name}"
@@ -260,6 +347,9 @@ def check_skills(repo: Path) -> int:
             failures.append(f"{rel} points to {read_target(link)!r}, expected {target!r}")
         elif not link.exists():
             failures.append(f"{rel} is dangling")
+        mode = index_modes.get(rel)
+        if mode is not None and mode != "120000":
+            failures.append(f"{rel} is tracked with git index mode {mode}, expected 120000 (symlink)")
     if vendor.is_dir():
         for link in vendor.iterdir():
             if link.is_symlink() and managed_skill_target(read_target(link)):
@@ -274,10 +364,17 @@ def check_skills(repo: Path) -> int:
 
 
 def default_repo() -> Path:
-    return Path(__file__).resolve().parents[2]
+    candidate = Path(__file__).resolve().parents[2]
+    if (candidate / ".git").exists():
+        return candidate
+    cp = git(Path.cwd(), "rev-parse", "--show-toplevel")
+    if cp.returncode == 0 and cp.stdout.strip():
+        return Path(cp.stdout.strip()).resolve()
+    return candidate
 
 
 def main(argv: Sequence[str]) -> int:
+    configure_stdio()
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true", help="verify skill projections without writing")

@@ -45,4 +45,4 @@
 | `host.claude-hooks` / `host.codex-hooks` | Managed hook entries missing, outdated (e.g. v1 `hook-paths.py`/`.sh`), or config file is invalid JSON / symlinked. Run `upgrade` (or repair invalid JSON/symlink first). |
 | `eol.managed-attributes` / `eol.tracked-crlf` | Managed runtime files lack effective `eol=lf`, or tracked files have CRLF in index. See [Line endings](line-endings.md). |
 | `projection.subagents` / `preflight.subagents` | Subagent drift or hand-authored conflict. Run `python .agents/tools/generate-subagents.py` or resolve conflicts before `upgrade`. |
-| Corrupt `.agents/scaffold.json` | Legacy v1 selection JSON is malformed or conflicts with `AGENTS.md`. Fix/delete `.agents/scaffold.json` or pass explicit `--conventions/--no-conventions` and `--release/--no-release` to `upgrade`. |
+| Corrupt / conflicting `.agents/scaffold.json` | Malformed legacy `.agents/scaffold.json` always fails closed — repair or delete it before retrying. When valid JSON conflicts with `AGENTS.md`, pass explicit `--conventions/--no-conventions` and `--release/--no-release` to `upgrade`. |

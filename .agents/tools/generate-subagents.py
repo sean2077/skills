@@ -27,13 +27,22 @@ DO_NOT_EDIT = (
 )
 DUAL_HOST_NAME = re.compile(r"^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$")
 HOST_FIELD_KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")
-WINDOWS_RESERVED = frozenset({"con", "prn", "aux", "nul"})
+WINDOWS_RESERVED = frozenset(
+    {"con", "prn", "aux", "nul"}
+    | {f"com{n}" for n in range(1, 10)}
+    | {f"lpt{n}" for n in range(1, 10)}
+)
+YAML_KEYWORD_KEYS = frozenset({"y", "n", "yes", "no", "on", "off", "true", "false", "null"})
 NICKNAME_CANDIDATE = re.compile(r"^[A-Za-z0-9 _-]+$")
 SOURCE_FIELDS = frozenset({"name", "description", "claude", "codex"})
 CLAUDE_RESERVED = frozenset({"name", "description"})
 CODEX_RESERVED = frozenset({"name", "description", "developer_instructions"})
 CLAUDE_CSV_LIST_FIELDS = frozenset({"tools", "disallowedTools"})
+CLAUDE_STRING_FIELDS = frozenset({"model"})
+CODEX_STRING_FIELDS = frozenset({"model", "model_reasoning_effort", "sandbox_mode"})
 SOURCE_SUPPORT_FILES = frozenset({".gitkeep", "README.md"})
+TOML_INT_MIN = -(2**63)
+TOML_INT_MAX = 2**63 - 1
 
 
 def is_reparse_or_symlink(path: Path) -> bool:
@@ -45,7 +54,19 @@ def is_reparse_or_symlink(path: Path) -> bool:
 
 
 def read_text(path: Path) -> str:
-    return path.read_text(encoding="utf-8").replace("\r\n", "\n").replace("\r", "\n")
+    try:
+        return path.read_text(encoding="utf-8").replace("\r\n", "\n").replace("\r", "\n")
+    except (OSError, UnicodeError) as exc:
+        raise SystemExit(f"{path}: cannot read valid UTF-8 text: {exc}")
+
+
+def _no_duplicate_keys(pairs: Sequence[tuple]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key '{key}'")
+        out[key] = value
+    return out
 
 
 def write_text(path: Path, content: str) -> None:
@@ -131,16 +152,27 @@ def validate_str_list(name: str, value: Any, label: str, *, forbid_comma: bool =
             )
 
 
-def validate_host_value(name: str, key: str, value: Any, label: str) -> None:
+def validate_host_value(name: str, host_key: str, key: str, value: Any, label: str) -> None:
+    if host_key == "claude" and key in CLAUDE_CSV_LIST_FIELDS:
+        validate_str_list(name, value, label, forbid_comma=True)
+        return
+    if host_key == "claude" and key in CLAUDE_STRING_FIELDS:
+        validate_nonempty_str(name, value, label)
+        return
+    if host_key == "codex" and key in CODEX_STRING_FIELDS:
+        validate_nonempty_str(name, value, label)
+        return
     if isinstance(value, bool):
         return
     if isinstance(value, int):
+        if value < TOML_INT_MIN or value > TOML_INT_MAX:
+            raise SystemExit(f"subagent '{name}': {label} must fit in a signed 64-bit integer")
         return
     if isinstance(value, str):
         validate_nonempty_str(name, value, label)
         return
     if isinstance(value, list):
-        validate_str_list(name, value, label, forbid_comma=(key in CLAUDE_CSV_LIST_FIELDS))
+        validate_str_list(name, value, label)
         return
     raise SystemExit(
         f"subagent '{name}': {label} must be a string, bool, int, or list of strings"
@@ -178,7 +210,7 @@ def validate_source(name: str, meta: Any, instructions: Any) -> str:
                         f"subagent '{name}': nickname_candidates use only ASCII letters, digits, spaces, hyphens, and underscores"
                     )
             else:
-                validate_host_value(name, key, value, f"metadata.{host_key}.{key}")
+                validate_host_value(name, host_key, key, value, f"metadata.{host_key}.{key}")
 
     return instructions if instructions.endswith("\n") else instructions + "\n"
 
@@ -205,7 +237,8 @@ def render_claude(sa: Dict[str, Any]) -> str:
         k for k in claude if k not in ("tools", "model")
     )
     for key in ordered_keys:
-        fm.append(f"{key}: {render_scalar(claude[key], key=key, csv_lists=True)}")
+        key_out = jstr(key) if key.lower() in YAML_KEYWORD_KEYS else key
+        fm.append(f"{key_out}: {render_scalar(claude[key], key=key, csv_lists=True)}")
     banner = DO_NOT_EDIT.format(name=name)
     return "---\n" + "\n".join(fm) + f"\n---\n\n<!-- {banner} -->\n\n{instructions}"
 
@@ -282,7 +315,7 @@ def load_subagents(root: Path) -> List[Dict[str, Any]]:
             if is_reparse_or_symlink(src) or not src.is_file():
                 raise SystemExit(f"{rel(root, src)}: expected a regular non-symlink file")
         try:
-            meta = json.loads(read_text(meta_path))
+            meta = json.loads(read_text(meta_path), object_pairs_hook=_no_duplicate_keys)
         except ValueError as exc:
             raise SystemExit(f"subagent '{name}': metadata.json is not valid JSON: {exc}")
         instructions = validate_source(name, meta, read_text(instr_path))
@@ -308,18 +341,17 @@ def host_agent_paths(root: Path, directory: Path, extension: str) -> List[Path]:
     return found
 
 
-def run(
+def plan_projections(
     root: Path,
+    subagents: Sequence[Dict[str, Any]],
     *,
-    check: bool = False,
-    quiet: bool = False,
     adopted_paths: Optional[Set[Path]] = None,
-) -> int:
-    subagents = load_subagents(root)
+    check_conflicts: bool = True,
+) -> tuple:
     claude_dir = root / ".claude" / "agents"
     codex_dir = root / ".codex" / "agents"
     wanted: List[Dict[str, Any]] = []
-    expected_paths = set()
+    expected_paths: Set[Path] = set()
     for sa in subagents:
         for path, content in (
             (claude_dir / f"{sa['name']}.md", render_claude(sa)),
@@ -336,11 +368,50 @@ def run(
     ]
     stale_text = {path: read_text(path) for path in stale}
 
+    if check_conflicts:
+        adopted_canon = {os.path.normcase(os.path.abspath(str(p))) for p in (adopted_paths or set())}
+        for item in wanted:
+            path = item["path"]
+            preflight_directory(root, path.parent)
+            if os.path.lexists(path):
+                if is_reparse_or_symlink(path) or not path.is_file():
+                    raise SystemExit(f"{rel(root, path)}: expected a regular non-symlink file")
+                current = read_text(path)
+                if (
+                    current != item["content"]
+                    and not is_generated_projection(path, current)
+                    and os.path.normcase(os.path.abspath(str(path))) not in adopted_canon
+                ):
+                    raise SystemExit(
+                        f"{rel(root, path)}: hand-authored projection conflicts with existing "
+                        f".agents/subagents/{path.stem}; resolve or remove it before projection"
+                    )
+    return wanted, stale, stale_text
+
+
+def run(
+    root: Path,
+    *,
+    check: bool = False,
+    quiet: bool = False,
+    adopted_paths: Optional[Set[Path]] = None,
+) -> int:
+    subagents = load_subagents(root)
+    claude_dir = root / ".claude" / "agents"
+    codex_dir = root / ".codex" / "agents"
+    wanted, stale, stale_text = plan_projections(
+        root, subagents, adopted_paths=adopted_paths, check_conflicts=(not check)
+    )
+
     if check:
         drift: List[str] = []
         for item in wanted:
             path = item["path"]
-            if not path.is_file() or path.read_bytes() != item["content"].encode("utf-8"):
+            if (
+                is_reparse_or_symlink(path)
+                or not path.is_file()
+                or path.read_bytes() != item["content"].encode("utf-8")
+            ):
                 drift.append(rel(root, path))
         for path in stale:
             hand = not is_generated_projection(path, stale_text[path])
@@ -357,26 +428,9 @@ def run(
             print(f"generate-subagents --check: {len(wanted)} file(s) in sync ({len(subagents)} subagent(s))")
         return 0
 
-    adopted_canon = {os.path.normcase(os.path.abspath(str(p))) for p in (adopted_paths or set())}
-    for item in wanted:
-        path = item["path"]
-        preflight_directory(root, path.parent)
-        if os.path.lexists(path):
-            if is_reparse_or_symlink(path) or not path.is_file():
-                raise SystemExit(f"{rel(root, path)}: expected a regular non-symlink file")
-            current = read_text(path)
-            if (
-                current != item["content"]
-                and not is_generated_projection(path, current)
-                and os.path.normcase(os.path.abspath(str(path))) not in adopted_canon
-            ):
-                raise SystemExit(
-                    f"{rel(root, path)}: hand-authored projection conflicts with existing "
-                    f".agents/subagents/{path.stem}; resolve or remove it before projection"
-                )
-
-    claude_dir.mkdir(parents=True, exist_ok=True)
-    codex_dir.mkdir(parents=True, exist_ok=True)
+    if wanted:
+        claude_dir.mkdir(parents=True, exist_ok=True)
+        codex_dir.mkdir(parents=True, exist_ok=True)
     wrote = 0
     for item in wanted:
         path = item["path"]
@@ -388,17 +442,19 @@ def run(
         if is_generated_projection(path, stale_text[path]):
             path.unlink()
             pruned += 1
-            print(f"pruned orphan {rel(root, path)}")
-        else:
+            if not quiet:
+                print(f"pruned orphan {rel(root, path)}")
+        elif not quiet:
             print(
                 f"kept {rel(root, path)} -- hand-authored (no generated banner). "
                 "Run agent-scaffold upgrade to adopt it, or delete it by hand.",
                 file=sys.stderr,
             )
-    print(
-        f"generate-subagents: {len(subagents)} subagent(s); {wrote} file(s) written; "
-        f"{len(wanted) - wrote} unchanged; {pruned} pruned"
-    )
+    if not quiet:
+        print(
+            f"generate-subagents: {len(subagents)} subagent(s); {wrote} file(s) written; "
+            f"{len(wanted) - wrote} unchanged; {pruned} pruned"
+        )
     return 0
 
 

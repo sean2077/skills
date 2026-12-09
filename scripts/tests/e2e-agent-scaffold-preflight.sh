@@ -5,7 +5,7 @@
 # Exit 0 = all checks passed, 1 = failure. Needs git, bash, and Python 3.8+.
 set -uo pipefail
 
-usage() { sed -n '2,5p' "$0" | sed 's/^# \?//'; exit "${1:-0}"; }
+usage() { sed -n '2,5p' "$0" | sed 's/^# //; s/^#$//'; exit "${1:-0}"; }
 case "$#" in
   0) ;;
   1) case "$1" in -h|--help) usage 0 ;; *) usage 2 ;; esac ;;
@@ -124,9 +124,36 @@ mkdir -p "$M/.codex/agents"
 printf 'name = "other"\ndescription = "d"\ndeveloper_instructions = "body"\n' > "$M/.codex/agents/file-name.toml"
 run_py "$IMPORTER" --repo "$M" >"$work/mismatch.out" 2>&1
 check "filename/name mismatch fails closed" test "$?" != 0
+check "mismatch rename error names declared filename" grep -qF "other.toml" "$work/mismatch.out"
 check "mismatch writes no SSOT" test ! -e "$M/.agents/subagents"
 
-echo "== 5. Symlinked hook config rejected =="
+# Atomicity: existing subagent failing Codex render (triple single-quotes) blocks new imports BEFORE any write
+AT="$work/atomic-import"
+init_repo "$AT"
+mkdir -p "$AT/.agents/subagents/broken" "$AT/.claude/agents"
+printf '{"name":"broken","description":"d"}\n' > "$AT/.agents/subagents/broken/metadata.json"
+printf "Contains ''' triple quotes\n" > "$AT/.agents/subagents/broken/instructions.md"
+printf -- '---\nname: fresh\ndescription: "valid agent"\n---\n\nClean body.\n' > "$AT/.claude/agents/fresh.md"
+run_py "$IMPORTER" --repo "$AT" >"$work/atomic.out" 2>&1
+check "broken existing subagent fails importer before writing new SSOT" test "$?" != 0
+check "no partial fresh SSOT written on existing-agent render failure" test ! -e "$AT/.agents/subagents/fresh"
+
+# Leading-zero ints and invalid TOML array escape rejected
+LZ="$work/leading-zero"
+init_repo "$LZ"
+mkdir -p "$LZ/.codex/agents"
+printf 'name = "bad-int"\ndescription = "d"\nmax_turns = 0123\ndeveloper_instructions = "body"\n' > "$LZ/.codex/agents/bad-int.toml"
+run_py "$IMPORTER" --repo "$LZ" >/dev/null 2>&1
+check "leading-zero integer in Codex TOML fails closed" test "$?" != 0
+
+EA="$work/bad-array-escape"
+init_repo "$EA"
+mkdir -p "$EA/.codex/agents"
+printf 'name = "bad-arr"\ndescription = "d"\nnickname_candidates = ["a\\/b"]\ndeveloper_instructions = "body"\n' > "$EA/.codex/agents/bad-arr.toml"
+run_py "$IMPORTER" --repo "$EA" >/dev/null 2>&1
+check "illegal TOML escape in string array fails closed" test "$?" != 0
+
+echo "== 5. Symlinked hook config, CLAUDE.md conflict/placeholder, invalid PYTHON_BIN, denied symlinks =="
 SL="$work/symlink-hook"
 init_repo "$SL"
 mkdir -p "$SL/.claude"
@@ -134,7 +161,33 @@ printf '{}\n' > "$work/outside-settings.json"
 run_py -c 'import os,sys; os.symlink(sys.argv[1], sys.argv[2])' "$work/outside-settings.json" "$SL/.claude/settings.json"
 ( cd "$SL" && bash "$H" apply ) >"$work/sl.out" 2>&1
 check "symlinked hook config exits 2" test "$?" = 2
-check "symlinked hook config explains rejection" grep -qF "symlinked hook configs are unsupported" "$work/sl.out"
+check "symlinked hook config explains rejection" grep -qF "symlinked or non-regular hook configs are unsupported" "$work/sl.out"
+
+# Explicit invalid PYTHON_BIN must fail closed (never silently fall back)
+( PYTHON_BIN="$work/no-such-python-bin" bash "$H" --help ) >/dev/null 2>&1
+check "invalid explicit PYTHON_BIN fails closed (exit 2)" test "$?" = 2
+
+# Denied symlink doctor leaves repo untouched
+DN="$work/deny-sym"
+init_repo "$DN"
+( cd "$DN" && AGENT_SCAFFOLD_TEST_DENY_SYMLINKS=1 bash "$H" apply ) >/dev/null 2>&1
+check "denied symlinks exits 2" test "$?" = 2
+check "denied symlinks leaves repo clean" test -z "$(git -C "$DN" status --porcelain)"
+
+# CLAUDE.md conflict alongside AGENTS.md refuses; placeholder materializes cleanly
+CC="$work/claude-conflict"
+init_repo "$CC"
+printf '# Agents\n' > "$CC/AGENTS.md"
+printf '# Different Claude\n' > "$CC/CLAUDE.md"
+git -C "$CC" add . && git -C "$CC" commit -q -m "both files"
+( cd "$CC" && bash "$H" apply ) >/dev/null 2>&1
+check "conflicting CLAUDE.md + AGENTS.md exits 2" test "$?" = 2
+check "conflicting CLAUDE.md untouched" grep -qF "Different Claude" "$CC/CLAUDE.md"
+
+printf 'AGENTS.md\n' > "$CC/CLAUDE.md"
+( cd "$CC" && bash "$H" apply --profile light ) >/dev/null 2>&1
+check "placeholder CLAUDE.md materializes cleanly" test "$?" = 0
+check "placeholder CLAUDE.md is now a real symlink" test -L "$CC/CLAUDE.md"
 
 if [ "$fails" -eq 0 ]; then
   echo "OK: e2e-agent-scaffold-preflight passed"

@@ -8,6 +8,7 @@ AGENTS.md headers and .agents/scaffold.json, and upgrading host hooks).
 
 from __future__ import annotations
 
+import copy
 import importlib.util
 import json
 import math
@@ -51,12 +52,14 @@ GUIDES_END = "<!-- agent-scaffold:guides:end -->"
 EOL_START = "# agent-scaffold:line-endings:start"
 EOL_END = "# agent-scaffold:line-endings:end"
 
-MANAGED_HOOK_FILES = (
-    "trunk_edit_guard.sh",
-    "authority_doc_budget.sh",
-    "hook-launcher.sh",
-    "hook-paths.py",
-    "hooks.py",
+GIT_ENV_STRIP = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_PREFIX")
+_MANAGED_LEGACY_HOOK_RE = re.compile(
+    r"""(?:^|[\s"'=/])\.agents/tools/(?:hooks/)?(?:trunk_edit_guard\.sh|authority_doc_budget\.sh|hook-launcher\.sh)(?=$|[\s"'])""",
+    re.IGNORECASE,
+)
+_MANAGED_PY_HOOK_RE = re.compile(
+    r"""(?:^|[\s"'=/])\.agents/tools/(?:hooks/)?(?:hooks\.py|hook-paths\.py)(?=$|[\s"']).*\s--(?:guard|budget)(?=$|\s)""",
+    re.IGNORECASE,
 )
 REQUIRED_ASSETS = frozenset(
     {
@@ -65,6 +68,7 @@ REQUIRED_ASSETS = frozenset(
         "contract.agents",
         "host.claude-hooks",
         "host.codex-hooks",
+        "runtime.hooks",
         "runtime.relink-skills",
         "runtime.subagent-generator",
     }
@@ -72,6 +76,8 @@ REQUIRED_ASSETS = frozenset(
 INSTALL_DIRECTORIES = (
     ".agents",
     ".agents/tools",
+    ".agents/tools/hooks",
+    ".agents/tools/release",
     ".agents/conventions",
     ".agents/skills",
     ".agents/subagents",
@@ -185,10 +191,38 @@ def json_text(value: Any) -> str:
     return json.dumps(value, indent=2, ensure_ascii=False) + "\n"
 
 
+def _is_symlink_or_reparse(path: Path) -> bool:
+    return bool(_relink_mod().is_reparse_or_symlink(path))
+
+
+def _require_safe_ancestors(root: Path, rel: str) -> Path:
+    relink = _relink_mod()
+    try:
+        dest = relink.within_repo(root, rel)
+    except relink.ContractError as exc:
+        raise CoreError(str(exc)) from exc
+    root_abs = Path(os.path.abspath(str(root)))
+    cur = Path(os.path.abspath(str(dest.parent)))
+    chain: List[Path] = []
+    while cur != root_abs:
+        chain.append(cur)
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    for directory in reversed(chain):
+        try:
+            relink.require_real_directory(directory)
+        except relink.ContractError as exc:
+            raise CoreError(str(exc)) from exc
+    return dest
+
+
 def atomic_write_bytes(target: Path, data: bytes, *, mode: Optional[int] = None) -> None:
+    if os.path.lexists(target) and (_is_symlink_or_reparse(target) or target.is_dir()):
+        raise CoreError(f"refusing to write through non-regular or symlinked target: {target}")
     target.parent.mkdir(parents=True, exist_ok=True)
-    if mode is None and target.is_file():
-        mode = stat.S_IMODE(target.stat().st_mode)
+    if mode is None:
+        mode = stat.S_IMODE(target.stat().st_mode) if target.is_file() else 0o644
     fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.agent-scaffold-", dir=str(target.parent))
     tmp = Path(tmp_name)
     try:
@@ -196,11 +230,10 @@ def atomic_write_bytes(target: Path, data: bytes, *, mode: Optional[int] = None)
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        if mode is not None:
-            try:
-                os.chmod(tmp, mode)
-            except OSError:
-                pass
+        try:
+            os.chmod(tmp, mode)
+        except OSError:
+            pass
         os.replace(tmp, target)
         _sync_parent_dir(target.parent)
     finally:
@@ -225,16 +258,13 @@ def _sync_parent_dir(directory: Path) -> None:
         os.close(dir_fd)
 
 
-def write_json(path: Path, value: Any) -> None:
-    _validate_json_value(value, str(path))
-    atomic_write_bytes(path, json_text(value).encode("utf-8"))
-
-
 def atomic_replace_file(source: Path, target: Path, *, executable: bool = False) -> bool:
     """Copy source to target atomically if content differs; preserve mtime on no-op."""
+    if os.path.lexists(target) and (_is_symlink_or_reparse(target) or not target.is_file()):
+        raise CoreError(f"refusing to overwrite symlink or non-regular file: {target}")
     data = source.read_bytes()
     changed = True
-    if target.is_file() and not target.is_symlink() and target.read_bytes() == data:
+    if target.is_file() and target.read_bytes() == data:
         changed = False
     if changed:
         mode = 0o755 if executable else (stat.S_IMODE(target.stat().st_mode) if target.is_file() else 0o644)
@@ -394,27 +424,51 @@ def active_line_invariants(manifest: Dict[str, Any], settings: Settings) -> List
 # ---------------------------------------------------------------------------
 
 
+def _read_text_with_style(path: Path) -> Tuple[str, bool, str]:
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        raise CoreError(f"cannot read {path}: {exc}") from exc
+    has_bom = raw.startswith(b"\xef\xbb\xbf")
+    payload = raw[3:] if has_bom else raw
+    try:
+        decoded = payload.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise CoreError(f"{path}: invalid UTF-8 text ({exc})") from exc
+    crlf_count = decoded.count("\r\n")
+    lf_count = decoded.count("\n")
+    newline = "\r\n" if (crlf_count > 0 and crlf_count == lf_count) else "\n"
+    return decoded.replace("\r\n", "\n").replace("\r", "\n"), has_bom, newline
+
+
+def _encode_with_style(lf_text: str, has_bom: bool, newline: str) -> bytes:
+    rendered = lf_text.replace("\n", "\r\n") if newline == "\r\n" else lf_text
+    prefix = b"\xef\xbb\xbf" if has_bom else b""
+    return prefix + rendered.encode("utf-8")
+
+
 def _read_lf(path: Path) -> str:
-    return path.read_text(encoding="utf-8").replace("\r\n", "\n").replace("\r", "\n")
+    return _read_text_with_style(path)[0]
 
 
-def marker_state(text: str) -> Tuple[int, int, Optional[int], Optional[int]]:
+def marker_state(text: str) -> Optional[Tuple[int, int]]:
     lines = text.splitlines()
     starts = [i for i, line in enumerate(lines) if line.startswith(START_PREFIX)]
     ends = [i for i, line in enumerate(lines) if line.strip() == END_MARKER]
     if not starts and not ends:
-        return 0, 0, None, None
+        return None
     if len(starts) != 1 or len(ends) != 1 or starts[0] >= ends[0]:
         raise CoreError(
             "AGENTS.md has malformed agent-scaffold markers (expected one start before one end)"
         )
-    return 1, 1, starts[0], ends[0]
+    return starts[0], ends[0]
 
 
 def extract_managed_block(text: str) -> Optional[str]:
-    count, _, start, end = marker_state(text)
-    if count == 0 or start is None or end is None:
+    span = marker_state(text)
+    if span is None:
         return None
+    start, end = span
     lines = text.splitlines()
     return "\n".join(lines[start : end + 1]) + "\n"
 
@@ -425,18 +479,32 @@ def parse_managed_header(block: str) -> Dict[str, str]:
     meta: Dict[str, str] = {}
     if not lines:
         return meta
-    opening = lines[0]
-    for key in ("profile", "conventions", "release", "domains"):
-        match = re.search(rf"\b{key}=([^\s>]+)", opening)
-        if match:
-            meta[key] = match.group(1)
+    opening = lines[0].strip()
+    if not opening.startswith(START_PREFIX) or not opening.endswith("-->"):
+        raise CoreError("AGENTS.md: malformed agent-scaffold:start opening comment")
+    inner = opening[len(START_PREFIX) : -len("-->")].strip()
+    inner = re.sub(r"^\([^)]*\)\s*", "", inner)
+    if inner:
+        for token in inner.split():
+            if "=" not in token:
+                raise CoreError(f"AGENTS.md: unexpected token {token!r} in agent-scaffold header")
+            key, val = token.split("=", 1)
+            if key not in ("profile", "conventions", "release", "domains") or not val:
+                raise CoreError(f"AGENTS.md: invalid header metadata {token!r}")
+            if key in meta:
+                raise CoreError(f"AGENTS.md: duplicate header key {key!r}")
+            meta[key] = val
     # Legacy v1 3-line comment format
     for line in lines[1:5]:
-        for key in ("profile", "domains"):
-            if key not in meta:
-                match = re.fullmatch(rf"<!-- agent-scaffold:{key}=([^\s>]+) -->", line.strip())
-                if match:
-                    meta[key] = match.group(1)
+        stripped = line.strip()
+        match = re.fullmatch(r"<!-- agent-scaffold:(profile|domains)=([^\s>]+) -->", stripped)
+        if match:
+            key, val = match.group(1), match.group(2)
+            if key in meta:
+                raise CoreError(f"AGENTS.md: duplicate header key {key!r}")
+            meta[key] = val
+    if "domains" in meta and ("conventions" in meta or "release" in meta):
+        raise CoreError("AGENTS.md: cannot mix v1 domains= with v2 conventions=/release= metadata")
     return meta
 
 
@@ -453,10 +521,17 @@ def _parse_legacy_domains_str(raw: str, source_label: str) -> Tuple[bool, bool]:
 
 
 def _load_legacy_scaffold_json(target: Path) -> Optional[Tuple[bool, bool]]:
+    relink = _relink_mod()
+    agents_dir = target / ".agents"
+    if os.path.lexists(agents_dir):
+        try:
+            relink.require_real_directory(agents_dir)
+        except relink.ContractError as exc:
+            raise CoreError(str(exc)) from exc
     legacy_path = target / LEGACY_GUIDANCE_FILE
     if not os.path.lexists(legacy_path):
         return None
-    if legacy_path.is_symlink() or not legacy_path.is_file():
+    if _is_symlink_or_reparse(legacy_path) or not legacy_path.is_file():
         raise CoreError(f"{LEGACY_GUIDANCE_FILE}: must be a regular non-symlink file")
     data = load_json(legacy_path, LEGACY_GUIDANCE_FILE)
     if not isinstance(data, dict):
@@ -470,6 +545,14 @@ def _load_legacy_scaffold_json(target: Path) -> Optional[Tuple[bool, bool]]:
     return any(d != "release" for d in domains), ("release" in domains)
 
 
+def _has_real_release_dir(target: Path) -> bool:
+    for rel in (".agents", ".agents/tools", ".agents/tools/release"):
+        candidate = target / rel
+        if _is_symlink_or_reparse(candidate) or not candidate.is_dir():
+            return False
+    return True
+
+
 def resolve_settings(
     target: Path,
     *,
@@ -479,8 +562,12 @@ def resolve_settings(
     agents_text: Optional[str] = None,
 ) -> Settings:
     agents = target / "AGENTS.md"
-    if agents_text is None and agents.is_file() and not agents.is_symlink():
-        agents_text = _read_lf(agents)
+    claude = target / "CLAUDE.md"
+    if agents_text is None:
+        if agents.is_file() and not _is_symlink_or_reparse(agents):
+            agents_text = _read_lf(agents)
+        elif not os.path.lexists(agents) and claude.is_file() and not _is_symlink_or_reparse(claude):
+            agents_text = _read_lf(claude)
     block = extract_managed_block(agents_text) if agents_text else None
     header = parse_managed_header(block) if block else {}
     legacy_json = _load_legacy_scaffold_json(target)
@@ -516,6 +603,12 @@ def resolve_settings(
             raise CoreError("AGENTS.md: malformed v2 conventions/release header values")
         inferred_conv = c_raw == "on"
         inferred_rel = r_raw == "on"
+        if legacy_json is not None and legacy_json != (inferred_conv, inferred_rel):
+            if conventions is None or release is None:
+                raise CoreError(
+                    f"conflicting selections in AGENTS.md and legacy {LEGACY_GUIDANCE_FILE}; "
+                    "pass explicit --conventions/--no-conventions and --release/--no-release"
+                )
     else:
         v1_from_header: Optional[Tuple[bool, bool]] = None
         if "domains" in header:
@@ -536,7 +629,7 @@ def resolve_settings(
             if block is not None:
                 migrated_from_v1 = True
             inferred_conv = True
-            inferred_rel = (target / ".agents" / "tools" / "release").is_dir()
+            inferred_rel = _has_real_release_dir(target)
 
     return Settings(
         profile=resolved_profile,
@@ -581,10 +674,11 @@ def render_agents_template(template_path: Path, settings: Settings) -> str:
 def splice_agents_block(existing: Optional[str], rendered_block: str) -> str:
     if existing is None or not existing.strip():
         return rendered_block
-    count, _, start, end = marker_state(existing)
-    if count == 0 or start is None or end is None:
+    span = marker_state(existing)
+    if span is None:
         sep = "" if existing.endswith("\n\n") else ("\n" if existing.endswith("\n") else "\n\n")
         return existing + sep + rendered_block
+    start, end = span
     lines = existing.splitlines()
     block_lines = rendered_block.rstrip("\n").splitlines()
     updated = lines[:start] + block_lines + lines[end + 1 :]
@@ -592,7 +686,7 @@ def splice_agents_block(existing: Optional[str], rendered_block: str) -> str:
 
 
 def managed_block_matches(agents_path: Path, template_path: Path, settings: Settings) -> bool:
-    if not agents_path.is_file() or agents_path.is_symlink():
+    if not agents_path.is_file() or _is_symlink_or_reparse(agents_path):
         return False
     current = extract_managed_block(_read_lf(agents_path))
     return current == render_agents_template(template_path, settings)
@@ -607,24 +701,26 @@ def line_endings_candidate(target_path: Path, source_path: Path) -> bytes:
     block = _read_lf(source_path).rstrip("\n")
     if EOL_START not in block or EOL_END not in block:
         raise CoreError(f"{source_path}: missing managed EOL block markers")
-    if not target_path.exists():
+    if not os.path.lexists(target_path):
         return (block + "\n").encode("utf-8")
-    if target_path.is_symlink() or not target_path.is_file():
+    if _is_symlink_or_reparse(target_path) or not target_path.is_file():
         raise CoreError(f"{target_path}: expected a regular non-symlink file")
-    existing = _read_lf(target_path)
+    existing, has_bom, newline = _read_text_with_style(target_path)
     lines = existing.splitlines()
     starts = [i for i, line in enumerate(lines) if line.strip() == EOL_START]
     ends = [i for i, line in enumerate(lines) if line.strip() == EOL_END]
     if not starts and not ends:
         body = existing.lstrip("\n")
         combined = block + "\n" + body if body else block + "\n"
-        return combined.encode("utf-8")
+        return _encode_with_style(combined, has_bom, newline)
     if len(starts) != 1 or len(ends) != 1 or starts[0] >= ends[0]:
         raise CoreError(f"{target_path}: malformed agent-scaffold EOL markers")
+    # Always hoist the managed EOL block to the top (after BOM) so project rules below take precedence.
     before = lines[: starts[0]]
     after = lines[ends[0] + 1 :]
-    merged = before + block.splitlines() + after
-    return ("\n".join(merged) + "\n").encode("utf-8")
+    tail = before + after
+    merged = block.splitlines() + tail
+    return _encode_with_style("\n".join(merged) + "\n", has_bom, newline)
 
 
 def reconcile_lines(
@@ -645,45 +741,82 @@ def reconcile_lines(
 
 
 def missing_required_lines(target: Path, lines: Sequence[str]) -> List[str]:
-    if not target.is_file():
+    if not os.path.lexists(target):
         return list(lines)
+    if _is_symlink_or_reparse(target) or not target.is_file():
+        raise CoreError(f"{target}: expected a regular non-symlink file")
     existing = set(_read_lf(target).splitlines())
     return [line for line in lines if line not in existing]
 
 
 def present_retired_lines(target: Path, lines: Sequence[str]) -> List[str]:
-    if not target.is_file():
+    if not os.path.lexists(target):
         return []
+    if _is_symlink_or_reparse(target) or not target.is_file():
+        raise CoreError(f"{target}: expected a regular non-symlink file")
     existing = set(_read_lf(target).splitlines())
     return [line for line in lines if line in existing]
 
 
-def _run_git(repo: Path, *args: str) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        ["git", "-C", str(repo), *args],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-    )
+def _run_git(
+    repo: Path, *args: str, input_text: Optional[str] = None
+) -> subprocess.CompletedProcess:
+    env = os.environ.copy()
+    for key in GIT_ENV_STRIP:
+        env.pop(key, None)
+    git_bin = shutil.which("git", path=env.get("PATH")) or "git"
+    try:
+        return subprocess.run(
+            [git_bin, "-C", str(repo), *args],
+            input=input_text,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            check=False,
+        )
+    except OSError as exc:
+        return subprocess.CompletedProcess(
+            [git_bin, "-C", str(repo), *args], 127, "", str(exc)
+        )
 
 
 def line_endings_checks(target: Path, managed_targets: Sequence[str]) -> List[Dict[str, Any]]:
     checks: List[Dict[str, Any]] = []
     if managed_targets:
-        attr = _run_git(target, "check-attr", "text", "eol", "--", *managed_targets)
-        if attr.returncode == 0:
+        stdin_payload = "\0".join(managed_targets) + "\0"
+        attr = _run_git(
+            target,
+            "--no-optional-locks",
+            "check-attr",
+            "-z",
+            "--stdin",
+            "text",
+            "eol",
+            input_text=stdin_payload,
+        )
+        if attr.returncode != 0:
+            checks.append(
+                check_record(
+                    "eol.managed-attributes",
+                    "fail",
+                    ".gitattributes",
+                    "ensure git check-attr succeeds in the repository",
+                    detail=attr.stderr.strip() or f"git check-attr exited {attr.returncode}",
+                )
+            )
+        else:
+            tokens = attr.stdout.split("\0")
             attrs: Dict[str, Dict[str, str]] = {}
-            for line in attr.stdout.splitlines():
-                parts = line.rsplit(": ", 2)
-                if len(parts) == 3:
-                    attrs.setdefault(parts[0].replace("\\", "/"), {})[parts[1]] = parts[2]
+            for idx in range(0, len(tokens) - 2, 3):
+                rel_key = tokens[idx].replace("\\", "/")
+                attrs.setdefault(rel_key, {})[tokens[idx + 1]] = tokens[idx + 2]
             bad = [
                 rel
                 for rel in managed_targets
-                if attrs.get(rel, {}).get("eol") != "lf"
+                if attrs.get(rel, {}).get("text") != "set" or attrs.get(rel, {}).get("eol") != "lf"
             ]
             if bad:
                 checks.append(
@@ -691,7 +824,7 @@ def line_endings_checks(target: Path, managed_targets: Sequence[str]) -> List[Di
                         "eol.managed-attributes",
                         "fail",
                         ".gitattributes",
-                        "ensure managed runtime and convention files resolve to eol=lf in .gitattributes",
+                        "ensure managed runtime and convention files resolve to text eol=lf in .gitattributes",
                         detail=f"non-lf effective attribute: {', '.join(bad[:6])}",
                     )
                 )
@@ -702,20 +835,37 @@ def line_endings_checks(target: Path, managed_targets: Sequence[str]) -> List[Di
                         "pass",
                         ".gitattributes",
                         "",
-                        detail=f"{len(managed_targets)} managed file(s) resolve to eol=lf",
+                        detail=f"{len(managed_targets)} managed file(s) resolve to text eol=lf",
                     )
                 )
 
-    eol_ls = _run_git(target, "ls-files", "--eol")
-    if eol_ls.returncode == 0:
+    eol_ls = _run_git(target, "--no-optional-locks", "ls-files", "--eol", "-z")
+    if eol_ls.returncode != 0:
+        checks.append(
+            check_record(
+                "eol.tracked-crlf",
+                "fail",
+                ".gitattributes",
+                "ensure git ls-files --eol succeeds in the repository",
+                detail=eol_ls.stderr.strip() or f"git ls-files --eol exited {eol_ls.returncode}",
+            )
+        )
+    else:
         crlf_files: List[str] = []
-        for line in eol_ls.stdout.splitlines():
-            if "\t" not in line:
+        for entry in eol_ls.stdout.split("\0"):
+            if not entry or "\t" not in entry:
                 continue
-            meta, path_rel = line.split("\t", 1)
-            tokens = meta.split()
-            # Format: i/<eol> w/<eol> attr/<attrs>
-            if len(tokens) >= 3 and tokens[0] in ("i/crlf", "i/mixed") and "eol=lf" in tokens[2]:
+            header, path_rel = entry.split("\t", 1)
+            parts = header.split(None, 2)
+            if len(parts) < 3:
+                continue
+            idx_eol, wt_eol, attr_col = parts
+            attr_tokens = set(attr_col[len("attr/") :].split()) if attr_col.startswith("attr/") else set()
+            if "-text" in attr_tokens or "binary" in attr_tokens or "eol=crlf" in attr_tokens:
+                continue
+            if "eol=lf" not in attr_tokens:
+                continue
+            if idx_eol in ("i/crlf", "i/mixed") or wt_eol in ("w/crlf", "w/mixed"):
                 crlf_files.append(path_rel)
         if crlf_files:
             checks.append(
@@ -724,7 +874,7 @@ def line_endings_checks(target: Path, managed_targets: Sequence[str]) -> List[Di
                     "attention",
                     ".gitattributes",
                     "normalize with `git add --renormalize .` after explicit authorization (or add -text/eol=crlf exceptions)",
-                    detail=f"{len(crlf_files)} tracked file(s) have CRLF in index under eol=lf (e.g. {', '.join(crlf_files[:3])})",
+                    detail=f"{len(crlf_files)} tracked file(s) have CRLF/mixed EOL under eol=lf (e.g. {', '.join(crlf_files[:3])})",
                 )
             )
     return checks
@@ -739,12 +889,17 @@ def is_managed_hook_command(command: str) -> bool:
     if not isinstance(command, str):
         return False
     normalized = command.replace("\\", "/")
-    if "alias.agent-scaffold-hook" in normalized:
+    if "alias.agent-scaffold-hook" in normalized.lower():
         return True
-    for name in MANAGED_HOOK_FILES:
-        if f".agents/tools/hooks/{name}" in normalized or f".agents/tools/{name}" in normalized:
-            return True
+    if _MANAGED_LEGACY_HOOK_RE.search(normalized):
+        return True
+    if _MANAGED_PY_HOOK_RE.search(normalized):
+        return True
     return False
+
+
+def _is_managed_entry(entry: Dict[str, Any]) -> bool:
+    return entry.get("type", "command") == "command" and is_managed_hook_command(entry.get("command", ""))
 
 
 def validate_hook_config(data: Any, label: str) -> Dict[str, Any]:
@@ -756,16 +911,29 @@ def validate_hook_config(data: Any, label: str) -> Dict[str, Any]:
     if not isinstance(hooks, dict):
         raise CoreError(f"{label}: 'hooks' must be an object")
     for event, groups in hooks.items():
-        if not isinstance(event, str) or not isinstance(groups, list):
+        if not isinstance(event, str):
+            raise CoreError(f"{label}: hook event key must be a string")
+        if groups is None:
+            continue
+        if not isinstance(groups, list):
             raise CoreError(f"{label}: hooks.{event} must be a list")
         for idx, group in enumerate(groups):
             if not isinstance(group, dict):
                 raise CoreError(f"{label}: hooks.{event}[{idx}] must be an object")
+            if "matcher" in group and group["matcher"] is not None and not isinstance(group["matcher"], str):
+                raise CoreError(f"{label}: hooks.{event}[{idx}].matcher must be a string")
             entries = group.get("hooks")
+            if entries is None:
+                continue
             if not isinstance(entries, list):
                 raise CoreError(f"{label}: hooks.{event}[{idx}].hooks must be a list")
             for h_idx, entry in enumerate(entries):
-                if not isinstance(entry, dict) or not isinstance(entry.get("command"), str):
+                if not isinstance(entry, dict):
+                    raise CoreError(f"{label}: hooks.{event}[{idx}].hooks[{h_idx}] must be an object")
+                hook_type = entry.get("type", "command")
+                if not isinstance(hook_type, str):
+                    raise CoreError(f"{label}: hooks.{event}[{idx}].hooks[{h_idx}].type must be a string")
+                if hook_type == "command" and not isinstance(entry.get("command"), str):
                     raise CoreError(f"{label}: hooks.{event}[{idx}].hooks[{h_idx}] must have string command")
     return data
 
@@ -773,16 +941,20 @@ def validate_hook_config(data: Any, label: str) -> Dict[str, Any]:
 def prepare_hooks(source_data: Dict[str, Any], profile: str) -> Dict[str, Any]:
     validate_hook_config(source_data, "hook source")
     result_hooks: Dict[str, List[Dict[str, Any]]] = {}
-    for event, groups in source_data.get("hooks", {}).items():
+    for event, groups in (source_data.get("hooks") or {}).items():
         kept_groups: List[Dict[str, Any]] = []
-        for group in groups:
+        for group in groups or []:
             kept_entries = [
-                dict(entry)
-                for entry in group["hooks"]
-                if not (profile == "light" and "--guard" in entry["command"])
+                copy.deepcopy(entry)
+                for entry in (group.get("hooks") or [])
+                if not (
+                    profile == "light"
+                    and entry.get("type", "command") == "command"
+                    and "--guard" in entry.get("command", "")
+                )
             ]
             if kept_entries:
-                new_group = dict(group)
+                new_group = copy.deepcopy(group)
                 new_group["hooks"] = kept_entries
                 kept_groups.append(new_group)
         if kept_groups:
@@ -800,40 +972,38 @@ def _group_key(group: Dict[str, Any]) -> str:
 
 
 def merge_hooks(existing_data: Optional[Dict[str, Any]], addition_data: Dict[str, Any]) -> Dict[str, Any]:
-    base = json.loads(json.dumps(existing_data)) if existing_data is not None else {}
+    base = copy.deepcopy(existing_data) if existing_data is not None else {}
     validate_hook_config(base, "existing hook config")
     validate_hook_config(addition_data, "managed hook addition")
 
-    existing_hooks = base.get("hooks")
-    if existing_hooks is None:
-        existing_hooks = {}
+    existing_hooks = base.get("hooks") or {}
     merged_hooks: Dict[str, List[Dict[str, Any]]] = {}
 
     # Strip all prior managed hook entries (v1 & v2), preserving every user entry & order.
     for event, groups in existing_hooks.items():
         cleaned_groups: List[Dict[str, Any]] = []
-        for group in groups:
-            user_entries = [e for e in group["hooks"] if not is_managed_hook_command(e["command"])]
+        for group in groups or []:
+            user_entries = [e for e in (group.get("hooks") or []) if not _is_managed_entry(e)]
             if user_entries:
-                new_group = dict(group)
+                new_group = copy.deepcopy(group)
                 new_group["hooks"] = user_entries
                 cleaned_groups.append(new_group)
         if cleaned_groups:
             merged_hooks[event] = cleaned_groups
 
     # Insert current managed hook entries into matching groups (or append new groups).
-    for event, add_groups in addition_data.get("hooks", {}).items():
+    for event, add_groups in (addition_data.get("hooks") or {}).items():
         dest_groups = merged_hooks.setdefault(event, [])
-        for add_group in add_groups:
+        for add_group in add_groups or []:
             key = _group_key(add_group)
             target_group = next((g for g in dest_groups if _group_key(g) == key), None)
             if target_group is None:
-                dest_groups.append(json.loads(json.dumps(add_group)))
+                dest_groups.append(copy.deepcopy(add_group))
             else:
-                present = {_canonical_entry(e) for e in target_group["hooks"]}
-                for entry in add_group["hooks"]:
+                present = {_canonical_entry(e) for e in (target_group.get("hooks") or [])}
+                for entry in add_group.get("hooks") or []:
                     if _canonical_entry(entry) not in present:
-                        target_group["hooks"].append(dict(entry))
+                        target_group["hooks"].append(copy.deepcopy(entry))
                         present.add(_canonical_entry(entry))
 
     if merged_hooks:
@@ -849,18 +1019,18 @@ def verify_hooks(existing_data: Dict[str, Any], expected_data: Dict[str, Any]) -
     errors: List[str] = []
 
     expected_tuples: Set[Tuple[str, str, str]] = set()
-    for event, groups in expected_data.get("hooks", {}).items():
-        for group in groups:
+    for event, groups in (expected_data.get("hooks") or {}).items():
+        for group in groups or []:
             gkey = _group_key(group)
-            for entry in group["hooks"]:
+            for entry in group.get("hooks") or []:
                 expected_tuples.add((event, gkey, _canonical_entry(entry)))
 
     actual_managed: Set[Tuple[str, str, str]] = set()
-    for event, groups in existing_data.get("hooks", {}).items():
-        for group in groups:
+    for event, groups in (existing_data.get("hooks") or {}).items():
+        for group in groups or []:
             gkey = _group_key(group)
-            for entry in group["hooks"]:
-                if is_managed_hook_command(entry["command"]):
+            for entry in group.get("hooks") or []:
+                if _is_managed_entry(entry):
                     actual_managed.add((event, gkey, _canonical_entry(entry)))
 
     missing = expected_tuples - actual_managed
@@ -903,21 +1073,29 @@ def preflight_symlinks(target: Path) -> None:
             relink.validate_destination(vendor / src.name, f"../../.agents/skills/{src.name}")
 
 
-def ensure_claude_md_symlink(target: Path) -> bool:
+def ensure_claude_md_symlink(
+    target: Path, *, skip_doctor: bool = False, replace_existing: bool = False
+) -> bool:
     relink = _relink_mod()
-    relink.doctor(target)
+    if not skip_doctor:
+        relink.doctor(target)
     link = relink.within_repo(target, "CLAUDE.md")
     agents = relink.within_repo(target, "AGENTS.md")
-    if agents.is_symlink() or not agents.is_file():
+    if _is_symlink_or_reparse(agents) or not agents.is_file():
         raise CoreError("cannot link CLAUDE.md: AGENTS.md does not exist")
     if link.is_symlink():
         current = relink.read_target(link)
         if current == "AGENTS.md" and link.exists():
             return False
         raise CoreError(f"projection conflict: CLAUDE.md points to {current!r}, expected 'AGENTS.md'")
-    if os.path.lexists(link) and not relink.is_placeholder(link, "AGENTS.md"):
-        raise CoreError("projection conflict: CLAUDE.md exists and differs from AGENTS.md")
-    action = "materialize-placeholder" if os.path.lexists(link) else "create"
+    if os.path.lexists(link):
+        if _is_symlink_or_reparse(link) or not link.is_file():
+            raise CoreError("projection conflict: CLAUDE.md exists but is not a regular file")
+        if not replace_existing and not relink.is_placeholder(link, "AGENTS.md"):
+            raise CoreError("projection conflict: CLAUDE.md exists and differs from AGENTS.md")
+        action = "replace-link" if replace_existing else "materialize-placeholder"
+    else:
+        action = "create"
     return relink.create_relative_link(link, agents, "AGENTS.md", action)
 
 
@@ -986,6 +1164,7 @@ def probe_hook_python(executable: str) -> Tuple[bool, str]:
             stderr=subprocess.PIPE,
             text=True,
             encoding="utf-8",
+            errors="replace",
             timeout=5,
             check=False,
         )
@@ -1092,7 +1271,6 @@ def _boundary_checks(target: Path) -> List[Dict[str, Any]]:
     relink = _relink_mod()
     checks: List[Dict[str, Any]] = []
     for rel in INSTALL_DIRECTORIES:
-        path = target / rel
         try:
             relink.require_real_directory(relink.within_repo(target, rel))
         except relink.ContractError as exc:
@@ -1101,9 +1279,12 @@ def _boundary_checks(target: Path) -> List[Dict[str, Any]]:
 
 
 def _inspect_copy_asset(skill_root: Path, target: Path, item: Dict[str, Any], *, for_verify: bool) -> Dict[str, Any]:
-    dest = target / item["target"]
+    try:
+        dest = _require_safe_ancestors(target, item["target"])
+    except CoreError as exc:
+        return check_record(item["id"], "fail" if for_verify else "attention", item["target"], "replace symlinked parent directory with a real directory", detail=str(exc))
     src = skill_root / item["source"]
-    if os.path.lexists(dest) and (dest.is_symlink() or not dest.is_file()):
+    if os.path.lexists(dest) and (_is_symlink_or_reparse(dest) or not dest.is_file()):
         status = "fail" if for_verify else "attention"
         return check_record(item["id"], status, item["target"], "remove conflicting symlink or directory", detail="target is not a regular file")
     if not dest.exists():
@@ -1128,15 +1309,18 @@ def _inspect_copy_asset(skill_root: Path, target: Path, item: Dict[str, Any], *,
 
 
 def _inspect_hooks(skill_root: Path, target: Path, settings: Settings, item: Dict[str, Any], *, for_verify: bool) -> Dict[str, Any]:
-    dest = target / item["target"]
+    try:
+        dest = _require_safe_ancestors(target, item["target"])
+    except CoreError as exc:
+        return check_record(item["id"], "fail" if for_verify else "attention", item["target"], "replace symlinked parent directory with a real directory", detail=str(exc))
     expected = prepare_hooks(load_json(skill_root / item["source"]), settings.profile)
-    if os.path.lexists(dest) and (dest.is_symlink() or not dest.is_file()):
+    if os.path.lexists(dest) and (_is_symlink_or_reparse(dest) or not dest.is_file()):
         return check_record(
             item["id"],
             "fail" if for_verify else "attention",
             item["target"],
             "replace symlinked hook config with a regular JSON file",
-            detail=f"{item['target']}: symlinked hook configs are unsupported",
+            detail=f"{item['target']}: symlinked or non-regular hook configs are unsupported",
         )
     if not dest.exists():
         return check_record(
@@ -1147,15 +1331,15 @@ def _inspect_hooks(skill_root: Path, target: Path, settings: Settings, item: Dic
         )
     try:
         current = load_json(dest, item["target"])
+        issues = verify_hooks(current, expected)
     except CoreError as exc:
         return check_record(
             item["id"],
             "fail" if for_verify else "attention",
             item["target"],
-            f"repair invalid JSON in {item['target']}",
+            f"repair invalid JSON or hook schema in {item['target']}",
             detail=str(exc),
         )
-    issues = verify_hooks(current, expected)
     if issues:
         return check_record(
             item["id"],
@@ -1167,7 +1351,7 @@ def _inspect_hooks(skill_root: Path, target: Path, settings: Settings, item: Dic
     return check_record(item["id"], "pass" if for_verify else "present", item["target"], "")
 
 
-def build_doctor(target: Path, manifest: Dict[str, Any]) -> Dict[str, Any]:
+def build_doctor(target: Path, manifest: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     relink = _relink_mod()
     settings = Settings(profile="default", conventions=True, release=False)
     checks: List[Dict[str, Any]] = []
@@ -1206,11 +1390,16 @@ def build_plan(
     template_path = skill_root / asset_by_id(manifest, "contract.agents")["source"]
     rendered = render_agents_template(template_path, settings)
 
-    if os.path.lexists(agents) and (agents.is_symlink() or not agents.is_file()):
+    if os.path.lexists(agents) and (_is_symlink_or_reparse(agents) or not agents.is_file()):
         checks.append(check_record("contract.agents", "attention", "AGENTS.md", "replace AGENTS.md with a regular file"))
     elif not agents.exists():
-        if claude.is_file() and not claude.is_symlink():
-            checks.append(check_record("contract.agents", "adopt", "AGENTS.md", "", detail="adopt prose from CLAUDE.md into AGENTS.md"))
+        if claude.is_file() and not _is_symlink_or_reparse(claude):
+            try:
+                extract_managed_block(_read_lf(claude))
+            except CoreError as exc:
+                checks.append(check_record("contract.agents", "attention", "CLAUDE.md", "repair malformed markers or invalid UTF-8 in CLAUDE.md", detail=str(exc)))
+            else:
+                checks.append(check_record("contract.agents", "adopt", "AGENTS.md", "", detail="adopt prose from CLAUDE.md into AGENTS.md"))
         else:
             checks.append(check_record("contract.agents", "create", "AGENTS.md", ""))
     else:
@@ -1236,9 +1425,9 @@ def build_plan(
             checks.append(check_record("projection.claude-md", "attention", "CLAUDE.md", "point CLAUDE.md symlink to AGENTS.md", detail=f"projection conflict: points to {cur!r}"))
     elif os.path.lexists(claude):
         relink = _relink_mod()
-        if not claude.is_file():
+        if _is_symlink_or_reparse(claude) or not claude.is_file():
             checks.append(check_record("projection.claude-md", "attention", "CLAUDE.md", "remove non-file CLAUDE.md"))
-        elif not agents.exists():
+        elif not os.path.lexists(agents):
             checks.append(check_record("projection.claude-md", "adopt", "CLAUDE.md", "", detail="adopt prose from CLAUDE.md and link CLAUDE.md -> AGENTS.md"))
         elif relink.is_placeholder(claude, "AGENTS.md"):
             checks.append(check_record("projection.claude-md", "refresh", "CLAUDE.md", "", detail="materialize symlink placeholder"))
@@ -1255,7 +1444,7 @@ def build_plan(
     except CoreError as exc:
         checks.append(check_record(eol_asset["id"], "attention", eol_asset["target"], "repair .gitattributes EOL markers", detail=str(exc)))
     else:
-        if not eol_path.exists():
+        if not os.path.lexists(eol_path):
             checks.append(check_record(eol_asset["id"], "create", eol_asset["target"], ""))
         elif eol_path.read_bytes() == eol_expected:
             checks.append(check_record(eol_asset["id"], "present", eol_asset["target"], ""))
@@ -1271,13 +1460,17 @@ def build_plan(
             checks.append(rec)
         else:
             dest = target / item["target"]
-            checks.append(check_record(item["id"], "present" if dest.exists() else "create", item["target"], ""))
+            checks.append(check_record(item["id"], "present" if os.path.lexists(dest) else "create", item["target"], ""))
 
     # Retired v1 & deactivated assets
     for rel in _retired_and_deactivated_paths(target, manifest, settings):
-        full = target / rel
-        if full.is_symlink():
-            checks.append(check_record(f"retired.{rel}", "attention", rel, "remove symlinked retired file manually", detail="refusing to delete symlink"))
+        try:
+            full = _require_safe_ancestors(target, rel)
+        except CoreError as exc:
+            checks.append(check_record(f"retired.{rel}", "attention", rel, "replace symlinked parent directory manually", detail=str(exc)))
+            continue
+        if _is_symlink_or_reparse(full) or not full.is_file():
+            checks.append(check_record(f"retired.{rel}", "attention", rel, "remove non-regular or symlinked retired path manually", detail="refusing to delete symlink or non-regular path"))
         else:
             needs_upgrade = True
             checks.append(check_record(f"retired.{rel}", "remove", rel, "run agent-scaffold upgrade", detail="retired v1 or deactivated scaffold asset"))
@@ -1291,29 +1484,37 @@ def build_plan(
 
     # Line invariants + retired lines
     for inv in active_line_invariants(manifest, settings):
-        missing = missing_required_lines(target / inv["target"], inv["lines"])
-        checks.append(
-            check_record(
-                inv["id"],
-                "create" if missing else "present",
-                inv["target"],
-                "",
-                detail=f"missing {len(missing)} line(s)" if missing else None,
-            )
-        )
-    for rel_target, r_lines in manifest.get("retired_lines", {}).items():
-        lingering = present_retired_lines(target / rel_target, r_lines)
-        if lingering:
-            needs_upgrade = True
+        try:
+            missing = missing_required_lines(target / inv["target"], inv["lines"])
+        except CoreError as exc:
+            checks.append(check_record(inv["id"], "attention", inv["target"], f"replace non-regular {inv['target']} with a regular file", detail=str(exc)))
+        else:
             checks.append(
                 check_record(
-                    f"retired-lines.{rel_target}",
-                    "refresh",
-                    rel_target,
-                    "run agent-scaffold upgrade",
-                    detail=f"remove {len(lingering)} retired v1 line(s)",
+                    inv["id"],
+                    "create" if missing else "present",
+                    inv["target"],
+                    "",
+                    detail=f"missing {len(missing)} line(s)" if missing else None,
                 )
             )
+    for rel_target, r_lines in manifest.get("retired_lines", {}).items():
+        try:
+            lingering = present_retired_lines(target / rel_target, r_lines)
+        except CoreError as exc:
+            checks.append(check_record(f"retired-lines.{rel_target}", "attention", rel_target, f"replace non-regular {rel_target} with a regular file", detail=str(exc)))
+        else:
+            if lingering:
+                needs_upgrade = True
+                checks.append(
+                    check_record(
+                        f"retired-lines.{rel_target}",
+                        "refresh",
+                        rel_target,
+                        "run agent-scaffold upgrade",
+                        detail=f"remove {len(lingering)} retired v1 line(s)",
+                    )
+                )
 
     # Symlink & subagent preflight
     try:
@@ -1399,16 +1600,20 @@ def build_verify(
         checks.append(check_record(eol_asset["id"], "fail", eol_asset["target"], "repair .gitattributes", detail=str(exc)))
 
     for inv in active_line_invariants(manifest, settings):
-        missing = missing_required_lines(target / inv["target"], inv["lines"])
-        checks.append(
-            check_record(
-                inv["id"],
-                "fail" if missing else "pass",
-                inv["target"],
-                "run agent-scaffold upgrade" if missing else "",
-                detail=f"missing: {', '.join(missing)}" if missing else None,
+        try:
+            missing = missing_required_lines(target / inv["target"], inv["lines"])
+        except CoreError as exc:
+            checks.append(check_record(inv["id"], "fail", inv["target"], f"replace non-regular {inv['target']} with a regular file", detail=str(exc)))
+        else:
+            checks.append(
+                check_record(
+                    inv["id"],
+                    "fail" if missing else "pass",
+                    inv["target"],
+                    "run agent-scaffold upgrade" if missing else "",
+                    detail=f"missing: {', '.join(missing)}" if missing else None,
+                )
             )
-        )
 
     checks.extend(line_endings_checks(target, [item["target"] for item in active_copy]))
 
@@ -1476,17 +1681,16 @@ def apply_harness(
         raise CoreError(f"preflight failed — {summary}")
 
     if mode == "apply":
-        drift = [
-            c
-            for c in plan["checks"]
-            if (c["status"] == "refresh" and c["id"].startswith(("runtime.", "convention.")))
-            or c["status"] == "remove"
-        ]
-        if drift:
-            first = drift[0]
-            raise CoreError(f"{first['path']}: managed runtime drift requires upgrade")
         if settings.migrated_from_v1:
             raise CoreError("existing v1 scaffold detected; run `upgrade` for one-shot migration to v2")
+        if plan["apply_mode"] == "upgrade":
+            drift = [
+                c
+                for c in plan["checks"]
+                if c["status"] in ("refresh", "remove")
+            ]
+            first = drift[0]["path"] if drift else "AGENTS.md"
+            raise CoreError(f"{first}: managed harness drift requires upgrade")
 
     relink = _relink_mod()
     try:
@@ -1500,32 +1704,41 @@ def apply_harness(
         f"release: {'on' if settings.release else 'off'}"
     )
 
-    # 1. Adopt standalone CLAUDE.md into AGENTS.md if AGENTS.md is absent.
+    # 1-2. Compute and write AGENTS.md atomically BEFORE touching CLAUDE.md (non-destructive adoption).
     agents = target / "AGENTS.md"
     claude = target / "CLAUDE.md"
-    if not os.path.lexists(agents) and claude.is_file() and not claude.is_symlink():
-        raw_claude = claude.read_bytes()
-        atomic_write_bytes(agents, raw_claude)
-        claude.unlink()
-        print("[harness] CLAUDE.md prose adopted as AGENTS.md (SSOT)")
-
-    # 2. Reconcile AGENTS.md managed block in memory (no-op preserves mtime).
+    adopted_from_claude = (
+        not os.path.lexists(agents) and claude.is_file() and not _is_symlink_or_reparse(claude)
+    )
     template_path = skill_root / asset_by_id(manifest, "contract.agents")["source"]
     rendered_block = render_agents_template(template_path, settings)
-    existing_agents = _read_lf(agents) if agents.is_file() else None
-    updated_agents = splice_agents_block(existing_agents, rendered_block)
-    if existing_agents is None or updated_agents.encode("utf-8") != agents.read_bytes():
-        atomic_write_bytes(agents, updated_agents.encode("utf-8"))
-        print("[harness] AGENTS.md managed block updated (project prose preserved)")
 
-    # 3. Ensure CLAUDE.md -> AGENTS.md real symlink.
-    if ensure_claude_md_symlink(target):
+    if adopted_from_claude:
+        existing_agents, agents_bom, agents_nl = _read_text_with_style(claude)
+    elif agents.is_file() and not _is_symlink_or_reparse(agents):
+        existing_agents, agents_bom, agents_nl = _read_text_with_style(agents)
+    else:
+        existing_agents, agents_bom, agents_nl = None, False, "\n"
+
+    current_block = extract_managed_block(existing_agents) if existing_agents is not None else None
+    if existing_agents is None or adopted_from_claude or current_block != rendered_block:
+        updated_agents = splice_agents_block(existing_agents, rendered_block)
+        updated_bytes = _encode_with_style(updated_agents, agents_bom, agents_nl)
+        if not agents.is_file() or agents.read_bytes() != updated_bytes:
+            atomic_write_bytes(agents, updated_bytes)
+            if adopted_from_claude:
+                print("[harness] CLAUDE.md prose adopted as AGENTS.md (SSOT)")
+            else:
+                print("[harness] AGENTS.md managed block updated (project prose preserved)")
+
+    # 3. Ensure CLAUDE.md -> AGENTS.md real symlink (atomic replacement after AGENTS.md is persisted).
+    if ensure_claude_md_symlink(target, skip_doctor=True, replace_existing=adopted_from_claude):
         print("[harness] CLAUDE.md -> AGENTS.md linked")
 
     # 4. Install / refresh active copy & seed assets (preserving mtime on unchanged files).
     for item in active_assets(manifest, settings, strategies=("copy", "seed")):
         src = skill_root / item["source"]
-        dest = target / item["target"]
+        dest = _require_safe_ancestors(target, item["target"])
         if item["strategy"] == "seed":
             if not os.path.lexists(dest):
                 atomic_replace_file(src, dest, executable=False)
@@ -1536,15 +1749,14 @@ def apply_harness(
     removed: List[str] = []
     if mode == "upgrade":
         for rel in _retired_and_deactivated_paths(target, manifest, settings):
-            full = target / rel
-            if full.is_symlink():
-                raise CoreError(f"refusing to delete symlinked retired file: {rel}")
-            if full.is_file():
-                full.unlink()
-                removed.append(rel)
+            full = _require_safe_ancestors(target, rel)
+            if _is_symlink_or_reparse(full) or not full.is_file():
+                raise CoreError(f"refusing to delete symlink or non-regular retired path: {rel}")
+            full.unlink()
+            removed.append(rel)
         for rel_dir in PRUNABLE_DIRS:
             d = target / rel_dir
-            if d.is_dir() and not d.is_symlink():
+            if d.is_dir() and not _is_symlink_or_reparse(d):
                 try:
                     d.rmdir()
                 except OSError:
@@ -1554,15 +1766,19 @@ def apply_harness(
 
     # 6. Ensure source directories & .gitkeep seeds.
     for keep_rel in (".agents/skills/.gitkeep", ".agents/subagents/.gitkeep"):
-        keep = target / keep_rel
+        keep = _require_safe_ancestors(target, keep_rel)
         keep.parent.mkdir(parents=True, exist_ok=True)
         if not os.path.lexists(keep):
-            keep.write_bytes(b"")
+            atomic_write_bytes(keep, b"")
 
     # 7. Reconcile .gitattributes (EOL block + line invariants) in ONE atomic write.
     eol_asset = asset_by_id(manifest, "contract.line-endings")
     gitattr_path = target / eol_asset["target"]
     eol_bytes = line_endings_candidate(gitattr_path, skill_root / eol_asset["source"])
+    ga_bom = eol_bytes.startswith(b"\xef\xbb\xbf")
+    ga_decoded = (eol_bytes[3:] if ga_bom else eol_bytes).decode("utf-8")
+    ga_nl = "\r\n" if ("\r\n" in ga_decoded and ga_decoded.count("\r\n") == ga_decoded.count("\n")) else "\n"
+    ga_lf = ga_decoded.replace("\r\n", "\n").replace("\r", "\n")
     gitattr_req = [
         line
         for inv in active_line_invariants(manifest, settings)
@@ -1570,13 +1786,17 @@ def apply_harness(
         for line in inv["lines"]
     ]
     gitattr_ret = manifest.get("retired_lines", {}).get(".gitattributes", []) if mode == "upgrade" else []
-    gitattr_final = reconcile_lines(eol_bytes.decode("utf-8"), gitattr_req, remove_lines=gitattr_ret).encode("utf-8")
+    gitattr_final = _encode_with_style(
+        reconcile_lines(ga_lf, gitattr_req, remove_lines=gitattr_ret), ga_bom, ga_nl
+    )
     if not gitattr_path.is_file() or gitattr_path.read_bytes() != gitattr_final:
         atomic_write_bytes(gitattr_path, gitattr_final)
         print("[harness] .gitattributes reconciled (project rules preserved; no renormalization)")
 
     # 8. Reconcile .gitignore in ONE atomic write.
     gitignore_path = target / ".gitignore"
+    if os.path.lexists(gitignore_path) and (_is_symlink_or_reparse(gitignore_path) or not gitignore_path.is_file()):
+        raise CoreError(".gitignore: expected a regular non-symlink file")
     gitignore_req = [
         line
         for inv in active_line_invariants(manifest, settings)
@@ -1584,14 +1804,19 @@ def apply_harness(
         for line in inv["lines"]
     ]
     gitignore_ret = manifest.get("retired_lines", {}).get(".gitignore", []) if mode == "upgrade" else []
-    existing_gi = _read_lf(gitignore_path) if gitignore_path.is_file() else None
-    gitignore_final = reconcile_lines(existing_gi, gitignore_req, remove_lines=gitignore_ret).encode("utf-8")
+    if gitignore_path.is_file():
+        existing_gi, gi_bom, gi_nl = _read_text_with_style(gitignore_path)
+    else:
+        existing_gi, gi_bom, gi_nl = None, False, "\n"
+    gitignore_final = _encode_with_style(
+        reconcile_lines(existing_gi, gitignore_req, remove_lines=gitignore_ret), gi_bom, gi_nl
+    )
     if not gitignore_path.is_file() or gitignore_path.read_bytes() != gitignore_final:
         atomic_write_bytes(gitignore_path, gitignore_final)
 
     # 9. Reconcile host hooks in memory (no-op preserves mtime).
     for item in active_assets(manifest, settings, strategies=("merge-json",)):
-        dest = target / item["target"]
+        dest = _require_safe_ancestors(target, item["target"])
         addition = prepare_hooks(load_json(skill_root / item["source"]), settings.profile)
         existing_cfg = load_json(dest, item["target"]) if dest.is_file() else None
         merged = merge_hooks(existing_cfg, addition)
@@ -1601,7 +1826,7 @@ def apply_harness(
             print(f"[harness] hooks wired -> {item['target']}")
 
     # 10. Sync project skills & import/generate subagents in-process.
-    relink.sync_skills(target)
+    relink.sync_skills(target, skip_doctor=True)
     try:
         _importer_mod().import_subagents(target, preflight_only=False)
     except SystemExit as exc:
@@ -1740,6 +1965,13 @@ def _parse_public_cli(argv: Sequence[str]) -> Dict[str, Any]:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(errors="replace")
+            except (OSError, ValueError):
+                pass
     raw = list(sys.argv[1:] if argv is None else argv)
     try:
         # Minimal internal manifest query for repo static gates.
@@ -1772,16 +2004,41 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         target = _resolve_repo_root(parsed["repo"])
         mode = parsed["mode"]
         if mode == "doctor":
-            rep = build_doctor(target, manifest)
+            rep = build_doctor(target)
             print(json_text(rep) if parsed["json"] else render_report(rep), end="" if parsed["json"] else "\n")
             return 0 if rep["ok"] else 1
 
-        settings = resolve_settings(
-            target,
-            profile=parsed["profile"],
-            conventions=parsed["conventions"],
-            release=parsed["release"],
-        )
+        try:
+            settings = resolve_settings(
+                target,
+                profile=parsed["profile"],
+                conventions=parsed["conventions"],
+                release=parsed["release"],
+            )
+        except CoreError as exc:
+            if mode in ("plan", "verify") and parsed["json"]:
+                fallback = Settings(
+                    profile=parsed["profile"] or "default",
+                    conventions=True if parsed["conventions"] is None else parsed["conventions"],
+                    release=False if parsed["release"] is None else parsed["release"],
+                )
+                rep = build_report(
+                    mode,
+                    target,
+                    fallback,
+                    [
+                        check_record(
+                            "contract.settings",
+                            "attention" if mode == "plan" else "fail",
+                            "AGENTS.md",
+                            "repair AGENTS.md markers/header or legacy .agents/scaffold.json",
+                            detail=str(exc),
+                        )
+                    ],
+                )
+                print(json_text(rep), end="")
+                return 2
+            raise
         if mode == "plan":
             rep = build_plan(target, settings, manifest)
             print(json_text(rep) if parsed["json"] else render_report(rep), end="" if parsed["json"] else "\n")

@@ -417,6 +417,23 @@ exec "${TEST_REAL_GIT:?}" "$@"
         self.assert_code(self.invoke("remove", "--dir", wt.as_posix(), "--delete-branch"), 0)
         self.assertEqual(self.git(self.primary, "branch", "--list", "refactor/clean-engine"), "")
 
+    def test_done_and_remove_reject_subdirectory_symlink_and_duplicate_dir(self):
+        target = self.task("exact-root")
+        sub = target / "nested"
+        before = self.state()
+        self.assert_code(self.invoke("done", "--dir", sub.as_posix(), "--no-push"), 2)
+        self.assert_code(self.invoke("remove", "--dir", sub.as_posix()), 2)
+        self.assert_code(self.invoke("done", "--dir", target.as_posix(), "--dir", target.as_posix(), "--no-push"), 2)
+        link = self.base / "wt-symlink"
+        try:
+            link.symlink_to(target, target_is_directory=True)
+        except OSError:
+            pass
+        else:
+            self.assert_code(self.invoke("done", "--dir", link.as_posix(), "--no-push"), 2)
+            self.assert_code(self.invoke("remove", "--dir", link.as_posix()), 2)
+        self.assertEqual(self.state(), before)
+
 
 if __name__ == "__main__":
     unittest.main()
