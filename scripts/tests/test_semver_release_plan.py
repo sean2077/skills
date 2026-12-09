@@ -546,6 +546,30 @@ class ReleasePlanTests(unittest.TestCase):
         self.assertEqual(completed.returncode, 0)
         self.assertIn("read-only semantic-release plan", completed.stdout)
 
+    def test_custom_and_unprefixed_tag_prefix_supported(self) -> None:
+        self.tag("1.2.3")
+        self.commit("feat: unprefixed feature")
+        completed = self.planner_cli("--repo", str(self.repo), "--tag-prefix", "", "--json")
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        report = json.loads(completed.stdout)
+        self.assertEqual(report["analysis_scope"], "local-unprefixed-semver")
+        self.assertEqual(report["base"]["tag"], "1.2.3")
+        self.assertEqual(report["selected_tag"], "1.3.0")
+
+    def test_extract_changelog_accepts_em_dash_and_keep_a_changelog_hyphen(self) -> None:
+        extractor = REPO_ROOT / "skills/agent-scaffold/assets/runtime/release/extract-changelog.py"
+        for sep in ("—", "-"):
+            with self.subTest(sep=sep):
+                cl = self.repo / "CHANGELOG.md"
+                out = self.repo / "notes.md"
+                cl.write_text(f"# Changelog\n\n## [v1.0.0] {sep} 2026-09-22\n\n- Works.\n", encoding="utf-8")
+                cp = subprocess.run(
+                    [sys.executable, str(extractor), "--changelog", str(cl), "--tag", "v1.0.0", "--output", str(out)],
+                    capture_output=True, text=True, encoding="utf-8", check=False,
+                )
+                self.assertEqual(cp.returncode, 0, cp.stderr)
+                self.assertEqual(out.read_text(encoding="utf-8"), "- Works.\n")
+
 
 if __name__ == "__main__":
     unittest.main()

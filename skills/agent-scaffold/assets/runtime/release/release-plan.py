@@ -1,8 +1,8 @@
 #!/usr/bin/env python
 """Build a read-only semantic-release plan from local Git state.
 
-The script never fetches, edits, commits, tags, or pushes. Fetch tags before invoking it.
-Exit 0 means local analysis completed, 1 means attention is required, and 2 means analysis failed.
+Never fetches, edits, commits, tags, or pushes. Fetch tags before invoking it.
+Exit 0 = local analysis completed, 1 = attention required, 2 = analysis error.
 Analysis does not verify repository release policy or authorize publication.
 """
 
@@ -14,35 +14,23 @@ import re
 import subprocess
 import sys
 from dataclasses import dataclass
-from functools import cmp_to_key
 from pathlib import Path
-from typing import Any, Iterable, Optional, Sequence
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 
 SEMVER_RE = re.compile(
-    r"^(0|[1-9][0-9]*)\."
-    r"(0|[1-9][0-9]*)\."
-    r"(0|[1-9][0-9]*)"
+    r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
     r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
     r"(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$"
 )
 CREATED_PRERELEASE_RE = re.compile(r"^[a-z][a-z0-9-]*\.[1-9][0-9]*$")
 CONVENTIONAL_RE = re.compile(r"^([A-Za-z]+)(?:\([^)]+\))?(!)?:\s+\S")
 BREAKING_FOOTER_RE = re.compile(r"(?m)^BREAKING(?: CHANGE|-CHANGE):")
-PATCH_TYPES = {
-    "fix",
-    "perf",
-    "refactor",
-    "docs",
-    "chore",
-    "test",
-    "build",
-    "style",
-    "ci",
-}
+PATCH_TYPES = frozenset(
+    {"fix", "perf", "refactor", "docs", "chore", "test", "build", "style", "ci"}
+)
 GIT_OPERATION_MARKERS = {
     "merge": ("MERGE_HEAD",),
-    # REBASE_HEAD can outlive a completed rebase; the state directories are active-operation markers.
     "rebase/am": ("rebase-merge", "rebase-apply"),
     "cherry-pick": ("CHERRY_PICK_HEAD",),
     "revert": ("REVERT_HEAD",),
@@ -60,19 +48,22 @@ class SemVer:
     major: int
     minor: int
     patch: int
-    prerelease: tuple[str, ...]
-    build: tuple[str, ...]
+    prerelease: Tuple[str, ...]
+    build: Tuple[str, ...]
 
     @property
-    def core(self) -> tuple[int, int, int]:
+    def core(self) -> Tuple[int, int, int]:
         return (self.major, self.minor, self.patch)
 
+    def sort_key(self) -> Tuple[Any, ...]:
+        # SemVer 2.0.0: stable (1) > prerelease (0); numeric id (0, int) < alpha id (1, str).
+        if not self.prerelease:
+            return (self.core, 1, ())
+        parts = tuple((0, int(p), "") if p.isdigit() else (1, 0, p) for p in self.prerelease)
+        return (self.core, 0, parts)
 
-def run_git(
-    repo: Path,
-    *args: str,
-    check: bool = True,
-) -> subprocess.CompletedProcess[str]:
+
+def run_git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess:
     completed = subprocess.run(
         ["git", "-C", str(repo), *args],
         stdout=subprocess.PIPE,
@@ -88,27 +79,22 @@ def run_git(
     return completed
 
 
-def parse_semver(tag: str) -> Optional[SemVer]:
-    if not tag.startswith("v"):
+def parse_semver(tag: str, prefix: str = "v") -> Optional[SemVer]:
+    if prefix and not tag.startswith(prefix):
         return None
-    match = SEMVER_RE.fullmatch(tag[1:])
+    raw = tag[len(prefix) :]
+    match = SEMVER_RE.fullmatch(raw)
     if not match:
         return None
     prerelease = tuple(match.group(4).split(".")) if match.group(4) else ()
     if any(part.isdigit() and len(part) > 1 and part.startswith("0") for part in prerelease):
         return None
     build = tuple(match.group(5).split(".")) if match.group(5) else ()
-    return SemVer(
-        major=int(match.group(1)),
-        minor=int(match.group(2)),
-        patch=int(match.group(3)),
-        prerelease=prerelease,
-        build=build,
-    )
+    return SemVer(int(match.group(1)), int(match.group(2)), int(match.group(3)), prerelease, build)
 
 
-def parse_created_tag(tag: str) -> Optional[SemVer]:
-    version = parse_semver(tag)
+def parse_created_tag(tag: str, prefix: str = "v") -> Optional[SemVer]:
+    version = parse_semver(tag, prefix)
     if version is None or version.build:
         return None
     if version.prerelease and not CREATED_PRERELEASE_RE.fullmatch(".".join(version.prerelease)):
@@ -116,35 +102,7 @@ def parse_created_tag(tag: str) -> Optional[SemVer]:
     return version
 
 
-def compare_prerelease(left: tuple[str, ...], right: tuple[str, ...]) -> int:
-    if not left and not right:
-        return 0
-    if not left:
-        return 1
-    if not right:
-        return -1
-    for left_part, right_part in zip(left, right):
-        if left_part == right_part:
-            continue
-        left_numeric = left_part.isdigit()
-        right_numeric = right_part.isdigit()
-        if left_numeric and right_numeric:
-            return -1 if int(left_part) < int(right_part) else 1
-        if left_numeric != right_numeric:
-            return -1 if left_numeric else 1
-        return -1 if left_part < right_part else 1
-    if len(left) == len(right):
-        return 0
-    return -1 if len(left) < len(right) else 1
-
-
-def compare_semver(left: SemVer, right: SemVer) -> int:
-    if left.core != right.core:
-        return -1 if left.core < right.core else 1
-    return compare_prerelease(left.prerelease, right.prerelease)
-
-
-def increment(version: SemVer, bump: str) -> str:
+def increment(version: SemVer, bump: str, prefix: str = "v") -> str:
     if bump == "major":
         core = (version.major + 1, 0, 0)
     elif bump == "minor":
@@ -153,7 +111,7 @@ def increment(version: SemVer, bump: str) -> str:
         core = (version.major, version.minor, version.patch + 1)
     else:
         raise ValueError(f"unsupported bump: {bump}")
-    return f"v{core[0]}.{core[1]}.{core[2]}"
+    return f"{prefix}{core[0]}.{core[1]}.{core[2]}"
 
 
 def tag_exists(repo: Path, tag: str) -> bool:
@@ -164,30 +122,34 @@ def peel_tag(repo: Path, tag: str) -> str:
     return run_git(repo, "rev-parse", f"{tag}^{{commit}}").stdout.strip()
 
 
-def read_commit(repo: Path, commit: str) -> dict[str, str]:
-    output = run_git(repo, "show", "-s", "--format=%h%x00%P%x00%s%x00%b", commit).stdout
-    short_hash, parents, subject, body = output.split("\x00", 3)
-    return {
-        "hash": commit,
-        "short_hash": short_hash.strip(),
-        "parents": parents.strip(),
-        "subject": subject.strip(),
-        "body": body.strip(),
-    }
+def read_commits(repo: Path, revision: str) -> List[Dict[str, str]]:
+    """Read the entire commit range in one `git log` invocation (no N+1 `git show`)."""
+    output = run_git(repo, "log", "--format=%H%x1f%h%x1f%P%x1f%s%x1f%b%x1e", revision).stdout
+    commits: List[Dict[str, str]] = []
+    for raw in output.split("\x1e"):
+        record = raw.lstrip("\n")
+        if not record:
+            continue
+        fields = record.split("\x1f", 4)
+        if len(fields) != 5:
+            continue
+        commits.append(
+            {
+                "hash": fields[0].strip(),
+                "short_hash": fields[1].strip(),
+                "parents": fields[2].strip(),
+                "subject": fields[3].strip(),
+                "body": fields[4].strip(),
+            }
+        )
+    return commits
 
 
-def classify_commits(commits: Iterable[dict[str, str]]) -> tuple[list[dict[str, str]], dict[str, list[str]]]:
-    classified: list[dict[str, str]] = []
-    groups: dict[str, list[str]] = {
-        "breaking": [],
-        "feature": [],
-        "patch": [],
-        "merge": [],
-        "unclassified": [],
-    }
+def classify_commits(commits: Iterable[Dict[str, str]]) -> Tuple[List[Dict[str, str]], Dict[str, List[str]]]:
+    classified: List[Dict[str, str]] = []
+    groups: Dict[str, List[str]] = {"breaking": [], "feature": [], "patch": [], "merge": [], "unclassified": []}
     for commit in commits:
-        subject = commit["subject"]
-        body = commit["body"]
+        subject, body = commit["subject"], commit["body"]
         match = CONVENTIONAL_RE.match(subject)
         if (match and match.group(2)) or BREAKING_FOOTER_RE.search(body):
             kind = "breaking"
@@ -199,13 +161,14 @@ def classify_commits(commits: Iterable[dict[str, str]]) -> tuple[list[dict[str, 
             kind = "merge"
         else:
             kind = "unclassified"
-        item = {"hash": commit["hash"], "short_hash": commit["short_hash"], "subject": subject, "kind": kind}
-        classified.append(item)
+        classified.append(
+            {"hash": commit["hash"], "short_hash": commit["short_hash"], "subject": subject, "kind": kind}
+        )
         groups[kind].append(commit["short_hash"])
     return classified, groups
 
 
-def infer_bump(groups: dict[str, list[str]]) -> Optional[str]:
+def infer_bump(groups: Dict[str, List[str]]) -> Optional[str]:
     if groups["breaking"]:
         return "major"
     if groups["feature"]:
@@ -216,50 +179,62 @@ def infer_bump(groups: dict[str, list[str]]) -> Optional[str]:
 
 
 def resolve_repo(path: str) -> Path:
-    candidate = Path(path).resolve()
-    top = run_git(candidate, "rev-parse", "--show-toplevel").stdout.strip()
-    return Path(top).resolve()
+    return Path(run_git(Path(path).resolve(), "rev-parse", "--show-toplevel").stdout.strip()).resolve()
 
 
-def git_path(repo: Path, name: str) -> Path:
-    """Resolve a worktree-aware Git administrative path without assuming `.git/`."""
-    value = run_git(repo, "rev-parse", "--git-path", name).stdout.strip()
-    path = Path(value)
-    return path if path.is_absolute() else repo / path
-
-
-def active_git_operations(repo: Path) -> list[str]:
-    """Return active operation families represented by Git's administrative state."""
+def active_git_operations(repo: Path) -> List[str]:
+    git_dir_raw = run_git(repo, "rev-parse", "--git-dir").stdout.strip()
+    git_dir = Path(git_dir_raw)
+    if not git_dir.is_absolute():
+        git_dir = repo / git_dir
     return [
-        operation
-        for operation, markers in GIT_OPERATION_MARKERS.items()
-        if any(git_path(repo, marker).exists() for marker in markers)
+        op
+        for op, markers in GIT_OPERATION_MARKERS.items()
+        if any((git_dir / marker).exists() for marker in markers)
     ]
 
 
-def build_plan(repo_arg: str, target: Optional[str], release_branch: Optional[str] = None) -> dict[str, Any]:
+def resolve_highest_unique(repo: Path, items: List[Tuple[str, SemVer]]) -> Tuple[Optional[str], Optional[SemVer], Optional[str], Dict[str, str]]:
+    ordered = sorted(items, key=lambda pair: pair[1].sort_key())
+    top_version = ordered[-1][1]
+    top_key = top_version.sort_key()
+    tied = [tag for tag, ver in ordered if ver.sort_key() == top_key]
+    peeled = {tag: peel_tag(repo, tag) for tag in tied}
+    unique_commits = sorted(set(peeled.values()))
+    if len(unique_commits) != 1:
+        return None, top_version, None, peeled
+    return sorted(peeled)[0], top_version, unique_commits[0], peeled
+
+
+def analysis_scope_name(prefix: str) -> str:
+    if prefix == "v":
+        return "local-v-prefixed-semver"
+    if not prefix:
+        return "local-unprefixed-semver"
+    return f"local-{prefix}-prefixed-semver"
+
+
+def build_plan(
+    repo_arg: str,
+    target: Optional[str],
+    release_branch: Optional[str] = None,
+    tag_prefix: str = "v",
+) -> Dict[str, Any]:
     repo = resolve_repo(repo_arg)
-    checks: list[dict[str, Any]] = []
-    attention: list[dict[str, str]] = []
-    warnings: list[str] = []
+    checks: List[Dict[str, Any]] = []
+    attention: List[Dict[str, str]] = []
+    warnings: List[str] = []
 
     def add_check(check_id: str, status: str, summary: str, **details: Any) -> None:
-        item: dict[str, Any] = {"id": check_id, "status": status, "summary": summary}
-        item.update(details)
-        checks.append(item)
+        checks.append({"id": check_id, "status": status, "summary": summary, **details})
 
     def require_attention(item_id: str, message: str) -> None:
         attention.append({"id": item_id, "message": message})
 
-    branch_result = run_git(repo, "symbolic-ref", "--quiet", "--short", "HEAD", check=False)
-    branch = branch_result.stdout.strip() if branch_result.returncode == 0 else None
+    branch_cp = run_git(repo, "symbolic-ref", "--quiet", "--short", "HEAD", check=False)
+    branch = branch_cp.stdout.strip() if branch_cp.returncode == 0 else None
     if branch:
         add_check("attached-head", "ok", f"HEAD is attached to {branch}")
-    else:
-        add_check("attached-head", "attention", "HEAD is detached")
-        require_attention("attached-head", "Release work requires an attached branch before mutation.")
-
-    if branch:
         expected_branch = (release_branch or "").strip()
         if expected_branch:
             if branch == expected_branch:
@@ -270,24 +245,18 @@ def build_plan(repo_arg: str, target: Optional[str], release_branch: Optional[st
         else:
             add_check("release-line", "not_checked", "No repository release branch was supplied")
             warnings.append("Release branch policy was not checked; supply --release-branch from repository policy when known.")
+    else:
+        add_check("attached-head", "attention", "HEAD is detached")
+        require_attention("attached-head", "Release work requires an attached branch before mutation.")
 
     operations = active_git_operations(repo)
     if operations:
-        add_check(
-            "operation-state",
-            "attention",
-            "A Git operation is in progress",
-            operations=operations,
-        )
-        require_attention(
-            "operation-state",
-            "Finish or abort the active Git operation before release planning.",
-        )
+        add_check("operation-state", "attention", "A Git operation is in progress", operations=operations)
+        require_attention("operation-state", "Finish or abort the active Git operation before release planning.")
     else:
         add_check("operation-state", "ok", "No Git operation is in progress")
 
-    porcelain = run_git(repo, "status", "--porcelain").stdout
-    dirty_paths = [line for line in porcelain.splitlines() if line]
+    dirty_paths = [line for line in run_git(repo, "status", "--porcelain").stdout.splitlines() if line]
     if dirty_paths:
         add_check("clean-worktree", "attention", "Working tree is not clean", paths=dirty_paths)
         require_attention("clean-worktree", "Commit, move, or discard in-scope changes before release planning.")
@@ -295,12 +264,10 @@ def build_plan(repo_arg: str, target: Optional[str], release_branch: Optional[st
         add_check("clean-worktree", "ok", "Working tree is clean")
 
     shallow = run_git(repo, "rev-parse", "--is-shallow-repository").stdout.strip() == "true"
-    incomplete_roots: list[str] = []
+    incomplete_roots: List[str] = []
     if shallow:
-        roots = run_git(repo, "rev-list", "--max-parents=0", "HEAD").stdout.splitlines()
-        for root in roots:
-            raw = run_git(repo, "cat-file", "-p", root).stdout
-            headers = raw.split("\n\n", 1)[0].splitlines()
+        for root in run_git(repo, "rev-list", "--max-parents=0", "HEAD").stdout.splitlines():
+            headers = run_git(repo, "cat-file", "-p", root).stdout.split("\n\n", 1)[0].splitlines()
             if any(line.startswith("parent ") for line in headers):
                 incomplete_roots.append(root)
     history_complete = not incomplete_roots
@@ -311,18 +278,13 @@ def build_plan(repo_arg: str, target: Optional[str], release_branch: Optional[st
             "HEAD history is complete for base selection" if shallow else "Repository is not shallow",
         )
     else:
-        add_check(
-            "complete-head-history",
-            "attention",
-            "HEAD reaches a shallow boundary",
-            roots=incomplete_roots,
-        )
+        add_check("complete-head-history", "attention", "HEAD reaches a shallow boundary", roots=incomplete_roots)
         require_attention("complete-head-history", "Deepen or unshallow HEAD history before selecting a release base.")
 
-    result: dict[str, Any] = {
+    result: Dict[str, Any] = {
         "schema_version": 2,
         "status": "attention",
-        "analysis_scope": "local-v-prefixed-semver",
+        "analysis_scope": analysis_scope_name(tag_prefix),
         "release_policy": "not_verified",
         "repo": str(repo),
         "branch": branch,
@@ -339,18 +301,16 @@ def build_plan(repo_arg: str, target: Optional[str], release_branch: Optional[st
         "attention": attention,
         "warnings": warnings,
     }
-
     if not history_complete:
         return result
 
-    candidates: list[tuple[str, SemVer]] = []
-    invalid_tags: list[str] = []
-    other_format_tags: list[str] = []
+    candidates: List[Tuple[str, SemVer]] = []
+    invalid_tags: List[str] = []
+    other_format_tags: List[str] = []
     for tag in run_git(repo, "tag", "--merged", "HEAD").stdout.splitlines():
-        # Keep the modeled format as `v` plus a leading digit, so `v01.2.3` still
-        # reports as an ignored invalid tag rather than as an unrelated tag.
-        if tag.startswith("v") and len(tag) > 1 and tag[1].isdigit():
-            version = parse_semver(tag)
+        rest = tag[len(tag_prefix) :] if tag.startswith(tag_prefix) else ""
+        if tag.startswith(tag_prefix) and rest and rest[0].isdigit():
+            version = parse_semver(tag, tag_prefix)
             if version is None:
                 invalid_tags.append(tag)
             else:
@@ -360,80 +320,63 @@ def build_plan(repo_arg: str, target: Optional[str], release_branch: Optional[st
     result["ignored_invalid_tags"] = sorted(invalid_tags)
     result["other_format_tags"] = sorted(other_format_tags)
     if other_format_tags:
-        warnings.append("Tags outside the v-prefixed SemVer model are listed in other_format_tags; their meaning was not inferred. Confirm the repository tag policy before using this calculation.")
+        warnings.append(
+            f"Tags outside the {tag_prefix or 'unprefixed'} SemVer model are listed in other_format_tags; "
+            "confirm repository tag policy before using this calculation."
+        )
         if not candidates:
             add_check("tag-format", "attention", "Other tags exist but no modeled release base is reachable")
-            require_attention("tag-format", "Use repository policy to resolve the release model; this analyzer cannot establish a first release from these tags.")
+            require_attention(
+                "tag-format",
+                "Use repository policy or --tag-prefix to resolve the release model; "
+                "this analyzer cannot establish a first release from these tags.",
+            )
             return result
 
     base_tag: Optional[str] = None
     base_version: Optional[SemVer] = None
     base_commit: Optional[str] = None
     if candidates:
-        ordered = sorted(candidates, key=cmp_to_key(lambda left, right: compare_semver(left[1], right[1])))
-        highest_version = ordered[-1][1]
-        highest = [item for item in ordered if compare_semver(item[1], highest_version) == 0]
-        peeled = {tag: peel_tag(repo, tag) for tag, _ in highest}
-        commits = sorted(set(peeled.values()))
-        if len(commits) != 1:
-            add_check(
-                "reachable-semver-base",
-                "attention",
-                "Highest-precedence tags resolve to different commits",
-                tags=peeled,
-            )
-            require_attention(
-                "reachable-semver-base",
-                "Resolve equal-precedence build-metadata tag ambiguity before releasing.",
-            )
+        base_tag, base_version, base_commit, peeled = resolve_highest_unique(repo, candidates)
+        if base_commit is None:
+            add_check("reachable-semver-base", "attention", "Highest-precedence tags resolve to different commits", tags=peeled)
+            require_attention("reachable-semver-base", "Resolve equal-precedence build-metadata tag ambiguity before releasing.")
             return result
-        base_tag = sorted(peeled)[0]
-        base_version = highest_version
-        base_commit = commits[0]
-        ancestor = run_git(repo, "merge-base", "--is-ancestor", base_commit, "HEAD", check=False)
-        if ancestor.returncode != 0:
+        if run_git(repo, "merge-base", "--is-ancestor", base_commit, "HEAD", check=False).returncode != 0:
             add_check("reachable-semver-base", "attention", "Selected base is not an ancestor of HEAD")
             require_attention("reachable-semver-base", "Repair the local history or tag set before releasing.")
             return result
-        add_check(
-            "reachable-semver-base",
-            "ok",
-            f"Selected {base_tag}",
-            tags=sorted(peeled),
-            commit=base_commit,
-        )
+        add_check("reachable-semver-base", "ok", f"Selected {base_tag}", tags=sorted(peeled), commit=base_commit)
         result["base"] = {"tag": base_tag, "tags": sorted(peeled), "commit": base_commit}
     else:
-        add_check("reachable-semver-base", "ok", "No reachable modeled tag; calculating an initial v-prefixed version")
+        add_check("reachable-semver-base", "ok", "No reachable modeled tag; calculating an initial version")
 
     revision = f"{base_commit}..HEAD" if base_commit else "HEAD"
-    commit_hashes = [line for line in run_git(repo, "rev-list", revision).stdout.splitlines() if line]
-    commit_details = [read_commit(repo, commit) for commit in commit_hashes]
+    commit_details = read_commits(repo, revision)
     classified, groups = classify_commits(commit_details)
     bump = infer_bump(groups)
     result["commits"] = classified
     result["inferred_bump"] = bump
 
     inferred_tag: Optional[str] = None
-    if base_version is None and commit_hashes:
-        inferred_tag = "v0.1.0"
+    if base_version is None and commit_details:
+        inferred_tag = f"{tag_prefix}0.1.0"
     elif base_version is not None and not base_version.prerelease and bump:
-        inferred_tag = increment(base_version, bump)
+        inferred_tag = increment(base_version, bump, tag_prefix)
     result["inferred_tag"] = inferred_tag
 
-    target_version: Optional[SemVer] = None
     if target is not None:
-        target_version = parse_created_tag(target)
+        target_version = parse_created_tag(target, tag_prefix)
         if target_version is None:
             add_check("target-tag", "attention", "Requested tag is not a supported new release tag", tag=target)
             require_attention(
                 "target-tag",
-                "Use vX.Y.Z or vX.Y.Z-<lowercase-label>.N without build metadata.",
+                f"Use {tag_prefix}X.Y.Z or {tag_prefix}X.Y.Z-<lowercase-label>.N without build metadata.",
             )
         elif tag_exists(repo, target):
             add_check("target-tag", "attention", "Requested tag already exists", tag=target)
             require_attention("target-tag", "Choose a new tag; never move or replace an existing tag.")
-        elif base_version is not None and compare_semver(target_version, base_version) <= 0:
+        elif base_version is not None and target_version.sort_key() <= base_version.sort_key():
             add_check("target-tag", "attention", "Requested tag is not newer than the reachable base", tag=target)
             require_attention("target-tag", "Choose a version with greater SemVer precedence than the base.")
         else:
@@ -454,7 +397,7 @@ def build_plan(repo_arg: str, target: Optional[str], release_branch: Optional[st
         add_check("target-tag", "ok", f"Inferred tag {inferred_tag} is available")
         result["selected_tag"] = inferred_tag
 
-    if not commit_hashes:
+    if not commit_details:
         require_attention("release-commits", "No commits exist after the selected base.")
     if groups["unclassified"]:
         message = "Unclassified commit subjects: " + ", ".join(groups["unclassified"])
@@ -465,40 +408,27 @@ def build_plan(repo_arg: str, target: Optional[str], release_branch: Optional[st
     if target is None and bump == "major" and base_version is not None and base_version.major == 0:
         require_attention("pre-1-breaking", "Confirm whether the project promotes this breaking change to 1.0.0.")
 
-    selected_version = parse_created_tag(result["selected_tag"]) if result["selected_tag"] else None
-    if selected_version and not selected_version.prerelease and candidates:
-        same_core_prereleases = [
-            (tag, version)
-            for tag, version in candidates
-            if version.core == selected_version.core and version.prerelease
+    selected_version = parse_created_tag(result["selected_tag"], tag_prefix) if result["selected_tag"] else None
+    if selected_version and not selected_version.prerelease and candidates and any(
+        ver.core == selected_version.core and ver.prerelease for _, ver in candidates
+    ):
+        stable_candidates = [
+            (tag, ver)
+            for tag, ver in candidates
+            if not ver.prerelease and ver.sort_key() < selected_version.sort_key()
         ]
-        if same_core_prereleases:
-            stable_candidates = [
-                (tag, version)
-                for tag, version in candidates
-                if not version.prerelease and compare_semver(version, selected_version) < 0
-            ]
-            if stable_candidates:
-                previous = sorted(
-                    stable_candidates,
-                    key=cmp_to_key(lambda left, right: compare_semver(left[1], right[1])),
-                )[-1][1]
-                # Build metadata has no SemVer precedence. Apply the same ambiguity
-                # check as the release base before choosing a promotion notes range.
-                peeled = {tag: peel_tag(repo, tag) for tag, version in stable_candidates
-                          if compare_semver(version, previous) == 0}
-                if len(set(peeled.values())) != 1:
-                    add_check("release-notes-base", "attention",
-                              "Previous stable tags resolve to different commits", tags=peeled)
-                    require_attention("release-notes-base",
-                                      "Resolve equal-precedence stable tag ambiguity before selecting promotion notes.")
-                else:
-                    tag = sorted(peeled)[0]
-                    result["release_notes_base"] = {"tag": tag, "commit": peeled[tag]}
+        if stable_candidates:
+            prev_tag, _, prev_commit, prev_peeled = resolve_highest_unique(repo, stable_candidates)
+            if prev_commit is None:
+                add_check("release-notes-base", "attention", "Previous stable tags resolve to different commits", tags=prev_peeled)
+                require_attention(
+                    "release-notes-base",
+                    "Resolve equal-precedence stable tag ambiguity before selecting promotion notes.",
+                )
             else:
-                result["release_notes_base"] = {"tag": None, "commit": None}
+                result["release_notes_base"] = {"tag": prev_tag, "commit": prev_commit}
         else:
-            result["release_notes_base"] = result["base"]
+            result["release_notes_base"] = {"tag": None, "commit": None}
     else:
         result["release_notes_base"] = result["base"]
 
@@ -506,15 +436,15 @@ def build_plan(repo_arg: str, target: Optional[str], release_branch: Optional[st
     return result
 
 
-def emit(plan: dict[str, Any], as_json: bool) -> None:
+def emit(plan: Dict[str, Any], as_json: bool) -> None:
     if as_json:
         print(json.dumps(plan, ensure_ascii=False, indent=2, sort_keys=True))
         return
+    base = plan.get("base") or {}
     print(f"status: {plan['status']}")
     print(f"scope: {plan.get('analysis_scope', 'local-v-prefixed-semver')}; repository release policy not verified")
     print(f"repo: {plan.get('repo', '-')}")
     print(f"branch: {plan.get('branch') or '(detached)'}")
-    base = plan.get("base") or {}
     print(f"base: {base.get('tag') or '(no modeled base)'}")
     print(f"bump: {plan.get('inferred_bump') or '(undetermined)'}")
     print(f"target: {plan.get('selected_tag') or '(attention required)'}")
@@ -528,10 +458,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", default=".", help="repository path (default: current directory)")
     parser.add_argument("--target", help="exact target tag, e.g. v1.2.0 or v2.0.0-rc.1")
-    parser.add_argument(
-        "--release-branch",
-        help="expected release branch from repository policy; default branch is not assumed to be a release line",
-    )
+    parser.add_argument("--release-branch", help="expected release branch from repository policy")
+    parser.add_argument("--tag-prefix", default="v", help="tag prefix before X.Y.Z (default: 'v'; pass '' for unprefixed)")
     parser.add_argument("--json", action="store_true", help="emit the stable JSON report")
     raw = list(sys.argv[1:] if argv is None else argv)
     if any(value in ("-h", "--help") for value in raw) and raw not in (["-h"], ["--help"]):
@@ -542,12 +470,12 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parse_args(argv)
     try:
-        plan = build_plan(args.repo, args.target, args.release_branch)
+        plan = build_plan(args.repo, args.target, args.release_branch, args.tag_prefix)
     except (GitError, OSError, ValueError) as exc:
         plan = {
             "schema_version": 2,
             "status": "error",
-            "analysis_scope": "local-v-prefixed-semver",
+            "analysis_scope": analysis_scope_name(args.tag_prefix),
             "release_policy": "not_verified",
             "error": str(exc),
             "repo": str(Path(args.repo).resolve()),
@@ -562,4 +490,4 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    raise SystemExit(main())

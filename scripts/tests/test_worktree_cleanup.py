@@ -18,8 +18,8 @@ import unittest
 
 
 REPO = Path(__file__).resolve().parents[2]
-SOURCE = REPO / "skills/agent-scaffold/assets/runtime/worktree.sh"
-INSTALLED = Path(".agents/tools/worktree.sh")
+SOURCE = REPO / "skills/agent-scaffold/assets/runtime/worktree.py"
+INSTALLED = Path(".agents/tools/worktree.py")
 
 
 class WorktreeCleanupTests(unittest.TestCase):
@@ -81,7 +81,7 @@ class WorktreeCleanupTests(unittest.TestCase):
         env = self.env.copy()
         env.update(extra_env or {})
         return subprocess.run(
-            [self.bash, self.helper.as_posix(), *args],
+            [sys.executable, str(self.helper), *args],
             cwd=str(cwd or self.primary), env=env, input="",
             capture_output=True, text=True, encoding="utf-8", timeout=45,
         )
@@ -268,8 +268,37 @@ class WorktreeCleanupTests(unittest.TestCase):
     def test_done_partial_removal_reports_pending_and_retains_branch_for_recovery(self):
         target = self.task()
         shim_dir = self.base / "git shim"
-        shim = shim_dir / "git"
-        self.write(shim, """#!/usr/bin/env bash
+        if os.name == "nt":
+            shim = shim_dir / "git.cmd"
+            self.write(shim, (
+                "@echo off\r\n"
+                "setlocal\r\n"
+                "\"%TEST_PYTHON%\" \"%TEST_SHIM_PY%\" %*\r\n"
+                "exit /b %ERRORLEVEL%\r\n"
+            ))
+            shim_py = shim_dir / "shim.py"
+            self.write(shim_py, """import os, pathlib, subprocess, sys
+args = sys.argv[1:]
+idx = 2 if args[:1] == ["-C"] else 0
+if args[idx:idx+2] == ["worktree", "remove"]:
+    rc = subprocess.call([os.environ["TEST_REAL_GIT"], *args])
+    if rc != 0:
+        raise SystemExit(rc)
+    target = pathlib.Path(args[idx + 2])
+    target.mkdir(parents=True, exist_ok=True)
+    (target / "keep.txt").write_bytes(b"late data\\n")
+    raise SystemExit(1)
+raise SystemExit(subprocess.call([os.environ["TEST_REAL_GIT"], *args]))
+""")
+            extra = {
+                "PATH": str(shim_dir) + os.pathsep + self.env["PATH"],
+                "TEST_REAL_GIT": self.real_git,
+                "TEST_PYTHON": sys.executable,
+                "TEST_SHIM_PY": str(shim_py),
+            }
+        else:
+            shim = shim_dir / "git"
+            self.write(shim, """#!/usr/bin/env bash
 args=("$@")
 command_index=0
 [[ "${args[0]:-}" != -C ]] || command_index=2
@@ -282,11 +311,12 @@ if [[ "${args[$command_index]:-}" == worktree && "${args[$((command_index + 1))]
 fi
 exec "${TEST_REAL_GIT:?}" "$@"
 """)
-        shim.chmod(0o755)
-        result = self.invoke("done", "--dir", target.as_posix(), "--no-push", extra_env={
-            "PATH": str(shim_dir) + os.pathsep + self.env["PATH"],
-            "TEST_REAL_GIT": Path(self.real_git).as_posix(),
-        })
+            shim.chmod(0o755)
+            extra = {
+                "PATH": str(shim_dir) + os.pathsep + self.env["PATH"],
+                "TEST_REAL_GIT": Path(self.real_git).as_posix(),
+            }
+        result = self.invoke("done", "--dir", target.as_posix(), "--no-push", extra_env=extra)
         self.assert_code(result, 3)
         self.assertFalse((target / ".git").exists())
         self.assertEqual((target / "keep.txt").read_bytes(), b"late data\n")
@@ -362,6 +392,30 @@ exec "${TEST_REAL_GIT:?}" "$@"
         self.assert_refused_unchanged(link)
         self.assertTrue(link.is_dir())
         self.assertTrue(target.is_dir())
+
+
+    def test_remove_subcommand_handles_pr_and_discarded_worktrees_without_merge(self):
+        target = self.task("pr-branch")
+        main_before = self.git(self.primary, "rev-parse", "main")
+        # Dirty worktree refused unless --force
+        self.write(target / "uncommitted.txt", "dirty\n")
+        self.assert_code(self.invoke("remove", "--dir", target.as_posix()), 2)
+        self.assertTrue(target.exists())
+        (target / "uncommitted.txt").unlink()
+        # Clean remove without merge preserves main and deletes branch only when requested
+        self.assert_code(self.invoke("remove", "--dir", target.as_posix()), 0)
+        self.assertFalse(target.exists())
+        self.assertEqual(self.git(self.primary, "rev-parse", "main"), main_before)
+        self.assertNotEqual(self.git(self.primary, "branch", "--list", "fix/task"), "")
+
+    def test_new_supports_extended_conventional_commit_types(self):
+        result = self.invoke("new", "--type", "refactor", "clean-engine")
+        self.assert_code(result, 0)
+        wt = self.primary / ".worktrees/clean-engine"
+        self.assertTrue(wt.is_dir())
+        self.assertEqual(self.git(wt, "branch", "--show-current").strip(), "refactor/clean-engine")
+        self.assert_code(self.invoke("remove", "--dir", wt.as_posix(), "--delete-branch"), 0)
+        self.assertEqual(self.git(self.primary, "branch", "--list", "refactor/clean-engine"), "")
 
 
 if __name__ == "__main__":

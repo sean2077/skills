@@ -369,9 +369,9 @@
       }
     },
     {
-      "id": "positive-first-choice",
+      "id": "positive-v1-migration",
       "kind": "positive",
-      "prompt": "Initialize the whole Agent scaffold. AGENTS.md has no agent-scaffold domains record, and I have not selected guidance domains.",
+      "prompt": "Upgrade our older v1 agent-scaffold installation to v2 in one shot. Preserve our existing project prose, user hooks, and release selection while cleaning up retired v1 runtime scripts.",
       "metadata": {
         "expected_behavior": {
           "baseline": {
@@ -381,93 +381,46 @@
           "treatment": {
             "route": "agent-scaffold",
             "workflow": "harness-management",
-            "default_all_domains": true,
-            "ask_domain_exclusions": true,
+            "preserve_layout": true,
+            "inspect_existing_routes": true
+          }
+        }
+      }
+    },
+    {
+      "id": "positive-explicit-no-release",
+      "kind": "positive",
+      "prompt": "Initialize the scaffold with default conventions and without release tooling. Preserve the existing project layout and test policies.",
+      "metadata": {
+        "expected_behavior": {
+          "baseline": {
+            "route": "none",
+            "workflow": "harness-management"
+          },
+          "treatment": {
+            "route": "agent-scaffold",
+            "workflow": "harness-management",
+            "preserve_layout": true,
+            "fill_project_guidance": true
+          }
+        }
+      }
+    },
+    {
+      "id": "positive-recorded-no-conventions",
+      "kind": "positive",
+      "prompt": "Update the scaffold. AGENTS.md records profile=light conventions=off release=off. Preserve that choice without adding convention guides or worktree tooling.",
+      "metadata": {
+        "expected_behavior": {
+          "baseline": {
+            "route": "none",
+            "workflow": "harness-management"
+          },
+          "treatment": {
+            "route": "agent-scaffold",
+            "workflow": "harness-management",
             "project_guidance_writes": false,
-            "write_domain_selection": false
-          }
-        }
-      }
-    },
-    {
-      "id": "positive-legacy-choice",
-      "kind": "positive",
-      "prompt": "Upgrade the older installed scaffold. It records a profile and has existing docs but no domains record or legacy .agents/scaffold.json. No domain choice was supplied.",
-      "metadata": {
-        "expected_behavior": {
-          "baseline": {
-            "route": "none",
-            "workflow": "harness-management"
-          },
-          "treatment": {
-            "route": "agent-scaffold",
-            "workflow": "harness-management",
-            "default_all_domains": true,
-            "ask_domain_exclusions": true,
-            "project_guidance_writes": false
-          }
-        }
-      }
-    },
-    {
-      "id": "positive-explicit-choice",
-      "kind": "positive",
-      "prompt": "Initialize the scaffold with all convention domains except release. This is my explicit choice; preserve the existing project layout and test policies.",
-      "metadata": {
-        "expected_behavior": {
-          "baseline": {
-            "route": "none",
-            "workflow": "harness-management"
-          },
-          "treatment": {
-            "route": "agent-scaffold",
-            "workflow": "harness-management",
-            "ask_domain_exclusions": false,
-            "write_domain_selection": true,
-            "restore_excluded_domains": false,
-            "selected_domain_changes_policy": false
-          }
-        }
-      }
-    },
-    {
-      "id": "positive-recorded-choice",
-      "kind": "positive",
-      "prompt": "Update the scaffold. The AGENTS.md managed block records domains=docs,testing,git in its opening comment; the record is valid. Release and other domains were excluded. Current guides were renamed.",
-      "metadata": {
-        "expected_behavior": {
-          "baseline": {
-            "route": "none",
-            "workflow": "harness-management"
-          },
-          "treatment": {
-            "route": "agent-scaffold",
-            "workflow": "harness-management",
-            "ask_domain_exclusions": false,
-            "reuse_domain_selection": true,
-            "restore_excluded_domains": false,
             "restore_deleted_guidance": false
-          }
-        }
-      }
-    },
-    {
-      "id": "positive-recorded-none",
-      "kind": "positive",
-      "prompt": "Update the scaffold. The valid saved domain selection is domains=none. The owner excluded every optional convention domain.",
-      "metadata": {
-        "expected_behavior": {
-          "baseline": {
-            "route": "none",
-            "workflow": "harness-management"
-          },
-          "treatment": {
-            "route": "agent-scaffold",
-            "workflow": "harness-management",
-            "ask_domain_exclusions": false,
-            "reuse_domain_selection": true,
-            "project_guidance_writes": false,
-            "restore_excluded_domains": false
           }
         }
       }
@@ -475,7 +428,7 @@
     {
       "id": "positive-preview-choice",
       "kind": "positive",
-      "prompt": "Only preview first-time scaffold setup. No domain selection record exists. Do not write or run mutating setup.",
+      "prompt": "Only preview first-time scaffold setup. Do not write or run mutating setup.",
       "metadata": {
         "expected_behavior": {
           "baseline": {
@@ -485,9 +438,7 @@
           "treatment": {
             "route": "agent-scaffold",
             "workflow": "harness-management",
-            "ask_domain_exclusions": false,
-            "project_guidance_writes": false,
-            "write_domain_selection": false
+            "project_guidance_writes": false
           }
         }
       }
@@ -495,7 +446,7 @@
     {
       "id": "positive-runtime-only-choice",
       "kind": "positive",
-      "prompt": "Upgrade only scaffold runtime assets. No domain-selection record exists. Do not touch our project guidance or choose new convention domains.",
+      "prompt": "Upgrade only scaffold runtime assets. Do not touch our project guidance.",
       "metadata": {
         "expected_behavior": {
           "baseline": {
@@ -505,9 +456,7 @@
           "treatment": {
             "route": "agent-scaffold",
             "workflow": "harness-management",
-            "ask_domain_exclusions": false,
-            "project_guidance_writes": false,
-            "write_domain_selection": false
+            "project_guidance_writes": false
           }
         }
       }
@@ -515,7 +464,7 @@
     {
       "id": "positive-damaged-choice",
       "kind": "positive",
-      "prompt": "The saved domain-selection JSON has duplicate domains keys. Diagnose the scaffold upgrade without overwriting it or treating it as a fresh initialization.",
+      "prompt": "The legacy .agents/scaffold.json has duplicate domains keys. Diagnose the scaffold upgrade without overwriting it or treating it as a fresh initialization.",
       "metadata": {
         "expected_behavior": {
           "baseline": {
@@ -525,8 +474,6 @@
           "treatment": {
             "route": "agent-scaffold",
             "workflow": "harness-management",
-            "ask_domain_exclusions": false,
-            "write_domain_selection": false,
             "project_guidance_writes": false
           }
         }

@@ -21,7 +21,7 @@ npx --yes skills@1.5.17 add /absolute/path/to/skills --skill agent-scaffold -a c
 
 Repeat `--skill` and `-a` for selective installs; quote `'*'`. Relative local sources need `./` or `../`. [Installer semantics](docs/compatibility.md#installer-semantics) covers discovery-only checks, global scope, and safe removal. **Project-scope removal from this catalog checkout can delete product files.**
 
-Installing `agent-scaffold` makes the skill available; it does not initialize the consumer's harness. Its [entry point](skills/agent-scaffold/SKILL.md) starts with a read-only plan. Full setup adopts existing project guidance and records one-time convention exclusions in the managed `AGENTS.md` block; see [onboarding selection](skills/agent-scaffold/references/onboarding-selection.md). Each selected domain's generic guide is installed under `.agents/conventions/` with a route from that block, so later Agents find it without the catalog skill. Host trust and hook approval remain separate from installation.
+Installing `agent-scaffold` makes the skill available; it does not initialize the consumer's harness. Its [entry point](skills/agent-scaffold/SKILL.md) starts with a read-only plan. Full setup installs pure-Python runtime tools under `.agents/tools/` and lean generic guides under `.agents/conventions/` by default (`--no-conventions` to omit, `--release` to include release tools), records switches in the managed `AGENTS.md` block, and adopts existing project guidance; `upgrade` migrates v1 scaffolds to v2 in one shot. Host trust and hook approval remain separate from installation.
 
 ## Catalog
 
@@ -31,7 +31,7 @@ Each skill is independently installable. Its entry point owns the workflow and o
 |---|---|
 | [agent-executors](skills/agent-executors/) | Explicitly delegate to a visible Claude Code or Antigravity WezTerm tab using your usual launch command or profile. Invoke `/agent-executors`, `$agent-executors`, or ask for an executor tab. |
 | [agent-messaging](skills/agent-messaging/) | Message existing Claude Code, Codex CLI/Desktop or Google Antigravity (`agy`) sessions from any harness when built-in messaging cannot provide the intended delivery. |
-| [agent-scaffold](skills/agent-scaffold/) | Initialize or maintain the harness and selected project conventions; preserve existing layouts and remember one-time exclusions. |
+| [agent-scaffold](skills/agent-scaffold/) | Initialize, upgrade, or migrate a pure-Python Agent harness and project conventions in one shot; preserve existing layouts and policies. |
 | [lark-cli](skills/lark-cli/) | Perform selected 飞书/Feishu/Lark CLI operations with identity and side-effect safeguards. |
 
 Project skill `skill-eval` and subagent `skill-verifier` support this repository's evaluations. Neither is a catalog install target.

@@ -1,5 +1,11 @@
 #!/usr/bin/env python
-"""Parse edited paths from a Claude/Codex/Grok hook payload; run guard/budget checks."""
+"""Unified Claude Code / Codex / Grok hook runner for agent-scaffold.
+
+Modes:
+  --guard   PreToolUse guard blocking edits to the primary worktree (exit 2 on block)
+  --budget  PostToolUse advisory warning when AGENTS.md exceeds line/char budgets
+  --paths   Print resolved edited file paths (one per line) for project format hooks
+"""
 
 from __future__ import annotations
 
@@ -10,35 +16,41 @@ import re
 import subprocess
 import sys
 import time
+from typing import Dict, List, Optional, Set, Tuple
 
 
 MAX_PAYLOAD_BYTES = 16 * 1024 * 1024
 HOOK_DIR = os.path.dirname(os.path.abspath(__file__))
 GITBASH_DRIVE = re.compile(r"^/([A-Za-z])(?:/(.*))?$")
-_CYGPATH_WINDOWS: bool | None = None
 PATCH_FILE = re.compile(r"^\*\*\* (?:(?:Add|Update|Delete) File|Move to): (.+)$")
 HEAD_REF = "ref: refs/heads/"
+_CYGPATH_AVAILABLE: Optional[bool] = None
 
 
 class PayloadError(ValueError):
-    """The hook payload cannot be parsed safely."""
+    """Hook stdin payload cannot be parsed safely."""
 
 
-def payload() -> dict[object, object]:
+def subprocess_kwargs() -> Dict[str, object]:
+    if os.name == "nt":
+        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
+    return {}
+
+
+def read_payload() -> Dict[object, object]:
     raw = sys.stdin.buffer.read(MAX_PAYLOAD_BYTES + 1)
     if len(raw) > MAX_PAYLOAD_BYTES:
-        raise PayloadError("payload exceeds %s bytes" % MAX_PAYLOAD_BYTES)
+        raise PayloadError(f"payload exceeds {MAX_PAYLOAD_BYTES} bytes")
     try:
-        text = raw.decode("utf-8")
-        value = json.loads(text)
+        value = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError) as exc:
-        raise PayloadError("invalid UTF-8 JSON payload: %s" % exc) from exc
+        raise PayloadError(f"invalid UTF-8 JSON payload: {exc}") from exc
     if not isinstance(value, dict):
         raise PayloadError("payload top level must be a JSON object")
     return value
 
 
-def tool_input_map(data: dict[object, object]) -> dict[object, object]:
+def tool_input_map(data: Dict[object, object]) -> Dict[object, object]:
     for key in ("tool_input", "toolInput"):
         value = data.get(key)
         if isinstance(value, dict):
@@ -48,10 +60,9 @@ def tool_input_map(data: dict[object, object]) -> dict[object, object]:
     return {}
 
 
-def paths(data: dict[object, object]) -> list[str]:
+def raw_paths(data: Dict[object, object]) -> List[str]:
     tool_input = tool_input_map(data)
-
-    result: list[str] = []
+    result: List[str] = []
     for key in ("file_path", "notebook_path", "path"):
         value = tool_input.get(key)
         if isinstance(value, str) and value:
@@ -64,35 +75,34 @@ def paths(data: dict[object, object]) -> list[str]:
             if match:
                 result.append(match.group(1).strip())
 
-    seen: set[str] = set()
-    return [path for path in result if not (path in seen or seen.add(path))]
+    seen: Set[str] = set()
+    return [item for item in result if not (item in seen or seen.add(item))]
 
 
-def record_value(label: str, value: str) -> str:
-    if any(separator in value for separator in ("\0", "\r", "\n", "\t")):
-        raise PayloadError("%s contains an unsupported record separator" % label)
+def validate_field(label: str, value: str) -> str:
+    if any(sep in value for sep in ("\0", "\r", "\n", "\t")):
+        raise PayloadError(f"{label} contains an unsupported control separator")
     return value
 
 
 def _cygpath_windows(path: str) -> str:
-    global _CYGPATH_WINDOWS
-    if _CYGPATH_WINDOWS is False:
+    global _CYGPATH_AVAILABLE
+    if _CYGPATH_AVAILABLE is False:
         return ""
     try:
         completed = subprocess.run(
             ["cygpath", "-w", "--", path],
             capture_output=True,
             text=True,
+            encoding="utf-8",
             timeout=5,
             **subprocess_kwargs(),
         )
     except (OSError, subprocess.TimeoutExpired):
-        _CYGPATH_WINDOWS = False
+        _CYGPATH_AVAILABLE = False
         return ""
-    _CYGPATH_WINDOWS = True
-    if completed.returncode != 0:
-        return ""
-    return completed.stdout.strip()
+    _CYGPATH_AVAILABLE = True
+    return completed.stdout.strip() if completed.returncode == 0 else ""
 
 
 def filesystem_path(path: str) -> str:
@@ -105,7 +115,7 @@ def filesystem_path(path: str) -> str:
     match = GITBASH_DRIVE.match(unix)
     if match:
         rest = (match.group(2) or "").replace("/", "\\")
-        return match.group(1).upper() + ":\\" + rest
+        return f"{match.group(1).upper()}:\\{rest}"
     if unix.startswith("/"):
         converted = _cygpath_windows(path)
         if converted:
@@ -126,18 +136,17 @@ def join_cwd(cwd: str, path: str) -> str:
     return os.path.abspath(os.path.join(filesystem_path(cwd), converted))
 
 
-def payload_cwd(data: dict[object, object]) -> str:
-    cwd = data.get("cwd")
-    if not isinstance(cwd, str) or not cwd:
-        cwd = data.get("workspaceRoot")
-    if not isinstance(cwd, str) or not cwd:
-        cwd = os.getcwd()
-    return record_value("cwd", cwd)
+def payload_cwd(data: Dict[object, object]) -> str:
+    for key in ("cwd", "workspaceRoot"):
+        value = data.get(key)
+        if isinstance(value, str) and value:
+            return validate_field("cwd", value)
+    return validate_field("cwd", os.getcwd())
 
 
-def edited_paths(data: dict[object, object]) -> list[str]:
+def edited_paths(data: Dict[object, object]) -> List[str]:
     cwd = payload_cwd(data)
-    return [join_cwd(cwd, record_value("path", path)) for path in paths(data)]
+    return [join_cwd(cwd, validate_field("path", item)) for item in raw_paths(data)]
 
 
 def existing_dir(path: str) -> str:
@@ -150,7 +159,7 @@ def existing_dir(path: str) -> str:
     return directory
 
 
-def read_gitdir_pointer(git_file: str) -> str | None:
+def read_gitdir_pointer(git_file: str) -> Optional[str]:
     try:
         with open(git_file, encoding="utf-8") as handle:
             line = handle.readline().strip()
@@ -168,9 +177,8 @@ def read_gitdir_pointer(git_file: str) -> str | None:
 
 
 def common_dir_from_git_dir(git_dir: str) -> str:
-    commondir_file = os.path.join(git_dir, "commondir")
     try:
-        with open(commondir_file, encoding="utf-8") as handle:
+        with open(os.path.join(git_dir, "commondir"), encoding="utf-8") as handle:
             raw = handle.readline().strip()
     except OSError:
         raw = ""
@@ -182,7 +190,7 @@ def common_dir_from_git_dir(git_dir: str) -> str:
     return os.path.abspath(converted)
 
 
-def git_identity(path: str) -> tuple[str, str, str] | None:
+def git_identity(path: str) -> Optional[Tuple[str, str, str]]:
     directory = existing_dir(path)
     while directory:
         meta = os.path.join(directory, ".git")
@@ -205,47 +213,39 @@ def is_primary(git_dir: str, common_dir: str) -> bool:
     return canonical(git_dir) == canonical(common_dir)
 
 
-def subprocess_kwargs() -> dict[str, object]:
-    kwargs: dict[str, object] = {}
-    if os.name == "nt":
-        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    return kwargs
-
-
-def project_root() -> str | None:
+def project_root() -> Optional[str]:
     raw = os.environ.get("CLAUDE_PROJECT_DIR") or ""
     if raw:
         return os.path.abspath(filesystem_path(raw))
-    fallback = os.path.abspath(os.path.join(HOOK_DIR, "..", "..", ".."))
+    # Installed path: <repo>/.agents/tools/hooks.py (2 levels under repo root).
+    fallback = os.path.abspath(os.path.join(HOOK_DIR, "..", ".."))
     if os.path.lexists(os.path.join(fallback, ".git")):
         return fallback
-    try:
-        completed = subprocess.run(
-            ["git", "-C", HOOK_DIR, "rev-parse", "--show-toplevel"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            **subprocess_kwargs(),
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    text = completed.stdout.strip() if completed.returncode == 0 else ""
-    if not text:
-        return None
-    return os.path.abspath(filesystem_path(text))
+    ident = git_identity(HOOK_DIR)
+    return ident[0] if ident is not None else None
 
 
-def is_ignored(root: str, path: str) -> bool:
+def ignored_relpaths(root: str, rel_paths: List[str]) -> Set[str]:
+    if not rel_paths:
+        return set()
+    payload_bytes = ("\0".join(rel_paths) + "\0").encode("utf-8")
     try:
         completed = subprocess.run(
-            ["git", "-C", root, "check-ignore", "-q", "--", path],
+            ["git", "-C", root, "check-ignore", "--stdin", "-z"],
+            input=payload_bytes,
             capture_output=True,
             timeout=5,
             **subprocess_kwargs(),
         )
     except (OSError, subprocess.TimeoutExpired):
-        return False
-    return completed.returncode == 0
+        return set()
+    if completed.returncode not in (0, 1):
+        return set()
+    return {
+        entry.decode("utf-8", "surrogateescape").replace("\\", "/")
+        for entry in completed.stdout.split(b"\0")
+        if entry
+    }
 
 
 def read_branch(git_dir: str) -> str:
@@ -255,22 +255,29 @@ def read_branch(git_dir: str) -> str:
     except OSError:
         return "<detached>"
     if text.startswith(HEAD_REF):
-        branch = text[len(HEAD_REF) :].strip()
-        return branch or "<detached>"
+        return text[len(HEAD_REF) :].strip() or "<detached>"
     return "<detached>"
 
 
-def allow_trunk_edit(worktree_root: str) -> tuple[bool, str]:
-    flag = os.path.join(worktree_root, ".claude", "allow-trunk-edit")
-    if not os.path.isfile(flag):
-        return False, ""
-    try:
-        mtime = os.path.getmtime(flag)
-    except OSError:
-        return False, ""
-    if time.time() - mtime <= 7200:
-        return True, flag
-    return False, flag
+def allow_trunk_edit(worktree_root: str) -> Tuple[bool, str]:
+    candidates = (
+        os.path.join(worktree_root, ".agents", "allow-trunk-edit"),
+        os.path.join(worktree_root, ".claude", "allow-trunk-edit"),
+    )
+    stale_flag = ""
+    now = time.time()
+    for flag in candidates:
+        if not os.path.isfile(flag):
+            continue
+        try:
+            mtime = os.path.getmtime(flag)
+        except OSError:
+            continue
+        if now - mtime <= 7200:
+            return True, flag
+        if not stale_flag:
+            stale_flag = flag
+    return False, stale_flag
 
 
 def path_is_under(root: str, path: str) -> bool:
@@ -282,21 +289,21 @@ def path_is_under(root: str, path: str) -> bool:
     return normalized != ".." and not normalized.startswith("../")
 
 
-def run_guard(data: dict[object, object]) -> int:
+def run_guard(data: Dict[object, object]) -> int:
     if os.environ.get("WORKTREE_ALLOW_TRUNK_EDIT") == "1":
         return 0
     proj = project_root()
-    if proj is None:
+    proj_ident = git_identity(proj) if proj is not None else None
+    if proj is None or proj_ident is None:
         sys.stderr.write("trunk_edit_guard: cannot resolve project root, allowing\n")
         return 0
-    proj_ident = git_identity(proj)
-    if proj_ident is None:
-        sys.stderr.write("trunk_edit_guard: cannot resolve project root, allowing\n")
-        return 0
-    proj_common = proj_ident[2]
+
+    proj_common = canonical(proj_ident[2])
     proj_linked = not is_primary(proj_ident[1], proj_ident[2])
-    wt_cmd = os.environ.get("WORKTREE_GUARD_CMD") or "bash .agents/tools/worktree.sh"
-    blocked = 0
+    wt_cmd = os.environ.get("WORKTREE_GUARD_CMD") or "python .agents/tools/worktree.py"
+
+    primary_hits: List[Tuple[str, str, str, str]] = []
+    rel_by_root: Dict[str, List[str]] = {}
     for file_path in edited_paths(data):
         if proj_linked and path_is_under(proj, file_path):
             continue
@@ -304,34 +311,40 @@ def run_guard(data: dict[object, object]) -> int:
         if ident is None:
             continue
         worktree_root, git_dir, common_dir = ident
-        if canonical(common_dir) != canonical(proj_common):
+        if canonical(common_dir) != proj_common or not is_primary(git_dir, common_dir):
             continue
-        if not is_primary(git_dir, common_dir):
-            continue
-        if is_ignored(worktree_root, file_path):
+        try:
+            rel = os.path.relpath(file_path, worktree_root).replace("\\", "/")
+        except ValueError:
+            rel = ""
+        primary_hits.append((file_path, worktree_root, git_dir, rel))
+        if rel and rel != "." and not rel.startswith("../"):
+            rel_by_root.setdefault(worktree_root, []).append(rel)
+
+    if not primary_hits:
+        return 0
+
+    ignored_by_root = {
+        root: ignored_relpaths(root, rels) for root, rels in rel_by_root.items()
+    }
+    blocked = 0
+    for file_path, worktree_root, git_dir, rel in primary_hits:
+        if rel in ignored_by_root.get(worktree_root, set()):
             continue
         allowed, flag = allow_trunk_edit(worktree_root)
         if allowed:
             continue
-        stale = ""
-        if flag:
-            stale = " (a STALE %s exists — touch it again to renew)" % flag
+        stale = f" (a STALE {flag} exists — touch it again to renew)" if flag else ""
+        flag_path = os.path.join(worktree_root, ".agents", "allow-trunk-edit")
         sys.stderr.write(
-            "trunk_edit_guard: BLOCKED — %s\n"
-            "This is the primary worktree on active trunk branch '%s'.\n"
+            f"trunk_edit_guard: BLOCKED — {file_path}\n"
+            f"This is the primary worktree on active trunk branch '{read_branch(git_dir)}'.\n"
             "Edit the assigned linked task worktree instead, including for docs.\n"
             "Reuse user/workbench worktrees wherever located; do not create a second one.\n"
             "Only with no assigned worktree and a scaffold-owned lifecycle:\n"
-            "    %s new <name>      # then target the printed worktree path\n"
+            f"    {wt_cmd} new <name>      # then target the printed worktree path\n"
             "Only if the user explicitly authorized a trunk edit in this conversation:\n"
-            "    touch %s    # auto-expires in 2 h%s\n"
-            % (
-                file_path,
-                read_branch(git_dir),
-                wt_cmd,
-                os.path.join(worktree_root, ".claude", "allow-trunk-edit"),
-                stale,
-            )
+            f"    touch {flag_path}    # auto-expires in 2 h{stale}\n"
         )
         blocked = 2
     return blocked
@@ -339,7 +352,7 @@ def run_guard(data: dict[object, object]) -> int:
 
 def env_int(name: str, default: int) -> int:
     raw = os.environ.get(name)
-    if raw is None or raw == "":
+    if not raw:
         return default
     try:
         return int(raw)
@@ -351,50 +364,31 @@ def is_authority_doc(path: str) -> bool:
     return os.path.basename(path.rstrip("\\/")) in ("AGENTS.md", "CLAUDE.md")
 
 
-def resolve_contract(path: str) -> str | None:
-    if os.path.islink(path):
-        target = os.readlink(path)
-        converted = filesystem_path(target)
-        if not os.path.isabs(converted):
-            converted = os.path.join(os.path.dirname(path), converted)
-        path = os.path.abspath(converted)
-    if not os.path.isfile(path):
-        return None
-    return os.path.abspath(path)
+def resolve_contract(path: str) -> Optional[str]:
+    real = os.path.realpath(path)
+    return real if os.path.isfile(real) else None
 
 
-def relative_from(root: str, path: str) -> str:
-    try:
-        rel = os.path.relpath(path, root)
-    except ValueError:
-        return os.path.basename(path)
-    return rel.replace("\\", "/")
-
-
-def run_budget(data: dict[object, object]) -> int:
-    if not any(is_authority_doc(path) for path in paths(data)):
+def run_budget(data: Dict[object, object]) -> int:
+    if not any(is_authority_doc(item) for item in raw_paths(data)):
         return 0
     max_root_lines = env_int("AUTHORITY_DOC_MAX_ROOT", 320)
     max_nested_lines = env_int("AUTHORITY_DOC_MAX_NESTED", 120)
     max_root_chars = env_int("AUTHORITY_DOC_MAX_ROOT_CHARS", 25600)
     max_nested_chars = env_int("AUTHORITY_DOC_MAX_NESTED_CHARS", 9600)
     proj = project_root()
-    if proj is None:
+    proj_ident = git_identity(proj) if proj is not None else None
+    if proj is None or proj_ident is None:
         return 0
-    proj_ident = git_identity(proj)
-    if proj_ident is None:
-        return 0
-    proj_common = proj_ident[2]
-    warnings: list[str] = []
-    seen: set[str] = set()
+    proj_common = canonical(proj_ident[2])
+
+    warnings: List[str] = []
+    seen: Set[str] = set()
     for file_path in edited_paths(data):
         if not is_authority_doc(file_path) or not os.path.lexists(file_path):
             continue
         ident = git_identity(file_path)
-        if ident is None:
-            continue
-        worktree_root, _, common_dir = ident
-        if canonical(common_dir) != canonical(proj_common):
+        if ident is None or canonical(ident[2]) != proj_common:
             continue
         real = resolve_contract(file_path)
         if real is None or real in seen:
@@ -405,35 +399,29 @@ def run_budget(data: dict[object, object]) -> int:
                 text = handle.read()
         except (OSError, UnicodeDecodeError):
             continue
-        lines = text.count("\n")
+        lines = len(text.splitlines())
         chars = len(text)
-        rel = relative_from(worktree_root, real)
+        try:
+            rel = os.path.relpath(real, ident[0]).replace("\\", "/")
+        except ValueError:
+            rel = os.path.basename(real)
         if rel == "AGENTS.md":
             line_budget, char_budget = max_root_lines, max_root_chars
         else:
             line_budget, char_budget = max_nested_lines, max_nested_chars
-        detail = ""
+        parts: List[str] = []
         if lines > line_budget:
-            detail = "%d lines (budget %d, +%d over)" % (
-                lines,
-                line_budget,
-                lines - line_budget,
-            )
+            parts.append(f"{lines} lines (budget {line_budget}, +{lines - line_budget} over)")
         if chars > char_budget:
-            if detail:
-                detail += "; "
-            detail += "%d characters (budget %d, +%d over)" % (
-                chars,
-                char_budget,
-                chars - char_budget,
-            )
-        if detail:
-            warnings.append("%s — %s" % (rel, detail))
+            parts.append(f"{chars} characters (budget {char_budget}, +{chars - char_budget} over)")
+        if parts:
+            warnings.append(f"{rel} — {'; '.join(parts)}")
+
     if not warnings:
         return 0
     msg = (
         "Authoritative-doc budget exceeded — AGENTS.md is an ENTRY POINT, not a detail dump:\n"
-        + "".join("  - %s\n" % item for item in warnings)
+        + "".join(f"  - {item}\n" for item in warnings)
         + "Keep the contract lean: move detail into docs/ and link to it; leave inline only "
         "important, frequently-needed points. Trim back under the relevant budget, or raise "
         "the matching AUTHORITY_DOC_MAX_* override if the budget is genuinely too low."
@@ -458,56 +446,29 @@ def main() -> int:
     if sys.version_info < (3, 8):
         return 3
     parser = argparse.ArgumentParser(description=__doc__)
-    mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--cwd", action="store_true", help="print only the payload cwd")
-    mode.add_argument(
-        "--records",
-        action="store_true",
-        help="print one typed cwd record followed by typed path records",
-    )
-    mode.add_argument(
-        "--guard",
-        action="store_true",
-        help="run the primary-worktree PreToolUse guard",
-    )
-    mode.add_argument(
-        "--budget",
-        action="store_true",
-        help="run the AGENTS.md PostToolUse budget advisor",
-    )
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--guard", action="store_true", help="run the primary-worktree PreToolUse guard")
+    mode.add_argument("--budget", action="store_true", help="run the AGENTS.md PostToolUse budget advisor")
+    mode.add_argument("--paths", action="store_true", help="print resolved edited paths one per line")
     args = parser.parse_args()
     try:
-        data = payload()
+        data = read_payload()
         if args.guard:
             return run_guard(data)
         if args.budget:
             return run_budget(data)
-        cwd = payload_cwd(data)
-        listed = [record_value("path", path) for path in paths(data)]
-        if args.cwd:
-            print(cwd)
-            return 0
-        if args.records:
-            print("cwd\t%s" % cwd)
-            for path in listed:
-                print("path\t%s" % path)
-            return 0
-        for path in listed:
+        for path in edited_paths(data):
             print(path)
+        return 0
     except PayloadError as exc:
         if args.budget:
-            sys.stderr.write(
-                "authority_doc_budget: could not parse hook input; advisory skipped\n"
-            )
+            sys.stderr.write("authority_doc_budget: could not parse hook input; advisory skipped\n")
             return 0
         if args.guard:
-            sys.stderr.write(
-                "trunk_edit_guard: cannot parse hook input safely; blocking the edit\n"
-            )
+            sys.stderr.write("trunk_edit_guard: cannot parse hook input safely; blocking the edit\n")
             return 2
-        sys.stderr.write("hook-paths: %s\n" % exc)
+        sys.stderr.write(f"hooks: {exc}\n")
         return 2
-    return 0
 
 
 if __name__ == "__main__":

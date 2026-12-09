@@ -11,9 +11,9 @@ Use the smallest useful route. Ordinary research, requirements interviews, testi
 
 ## Establish conventions, then use the project
 
-Full scaffold setup adopts existing guidance and fills selected gaps. [One-time selection](../skills/agent-scaffold/references/onboarding-selection.md) owns first-use/legacy defaults and recorded exclusions; [project conventions](../skills/agent-scaffold/references/project-conventions.md) owns the guidance workflow. Later updates reuse the saved choice without asking again.
+Full scaffold setup adopts existing guidance and fills missing project facts. Fresh installs include the lean generic convention guides by default (`conventions=on`, `release=off`) without a blocking domain questionnaire; `--no-conventions` omits them and `--release` adds `.agents/tools/release/`. [Harness architecture](../skills/agent-scaffold/references/harness-architecture.md) owns switches and one-shot v1→v2 migration; [project conventions](../skills/agent-scaffold/references/project-conventions.md) owns the guidance workflow.
 
-Selecting a domain authorizes guidance within setup scope, not policy rewrites or side effects. Existing test-first/coverage rules, glossary owners, commit conventions, and publishers still apply, including in excluded domains. Each selected domain's generic daily rules install as `.agents/conventions/<domain>.md` (release: `.agents/tools/release/`) with one managed route, so later Agents find them without the installed skill or onboarding conversation. New guidance holds only the project facts those guides defer to, belongs in project-owned locations, and must be equally discoverable. Equivalent existing coverage can require no edits.
+Enabling conventions or `--release` scopes setup coverage, not policy rewrites or publication authority. Existing test-first/coverage rules, glossary owners, commit conventions, and publishers still apply. Generic daily rules install under `.agents/conventions/` (and `.agents/tools/release/` when `release=on`) with managed routes in `AGENTS.md`, so later Agents find them without the installed skill. New guidance holds only the project facts those guides defer to, belongs in project-owned locations, and must be equally discoverable. Equivalent existing coverage can require no edits.
 
 ## Collaboration, feedback and delivery
 
@@ -33,7 +33,7 @@ Source retirement does not uninstall consumer/global copies. Inspect ownership a
 
 Finish or explicitly terminate durable runs, including `.agent-workflows/deep-interview/` approval sessions, with their original pinned runtime. Preserve `.agent-workflows/`, `.agents/work/`, and Git-common-dir coordination leases/registries/journals; native goals or prose do not adopt them. Inventory-checker consumers must preserve or deliberately migrate executable entry points before uninstalling. No automatic state/worktree cleanup occurs.
 
-Direct release-script consumers must migrate or pin first. Release conventions, the tested analyzer, and changelog extractor now install to `.agents/tools/release/` when scaffold's `release` domain is selected, without old-path wrappers. Project release docs route there at task time, as this repository's [release flow](development.md#release-flow) does. Preserve adapted-material licensing and existing TDD, terminology, and release policies.
+Direct release-script consumers must migrate or pin first. Release conventions, the tested analyzer, and changelog extractor now install to `.agents/tools/release/` when `release=on` (`--release`), without old-path wrappers. Project release docs route there at task time, as this repository's [release flow](development.md#release-flow) does. Preserve adapted-material licensing and existing TDD, terminology, and release policies.
 
 ## Evidence
 

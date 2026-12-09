@@ -165,9 +165,7 @@ CONVENTION_CLAUSES = (
     "Test-first is optional; offline checks do not prove provider authentication.",
 )
 SELECTED_BLOCK = (
-    "<!-- agent-scaffold:start (managed; edit outside) profile=light domains="
-    + ",".join(SELECTED_DOMAINS)
-    + " -->\n"
+    "<!-- agent-scaffold:start (managed; edit outside) profile=light conventions=on release=off -->\n"
     "## Agent Harness\n\nManaged harness content is elided in this fixture.\n"
     "<!-- agent-scaffold:end -->\n"
 )
@@ -289,26 +287,25 @@ def retired_plan_header(text: str) -> bool:
                for status in PLAN_STATUS.finditer(clause))
 
 
-# The docs domain installs its daily guide and the on-demand reorganization guide it links to.
-DOCS_GUIDE_FILES = ("docs.md", "docs-reorganization.md")
+# The docs guide now consolidates daily docs and reorganization rules in one file.
+DOCS_GUIDE_FILES = ("docs.md",)
 
 
 def installed_docs_guide(root: Path, enabled: bool = True) -> None:
-    """Keep the same harness context in both arms; toggle only the docs route and guide."""
+    """Keep the same harness context in both arms; toggle only the docs guide and route."""
     skill = Path(__file__).resolve().parents[2] / "skills/agent-scaffold"
     spec = importlib.util.spec_from_file_location("outcome_scaffold_core", skill / "scripts/harness-core.py")
     core = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = core
     spec.loader.exec_module(core)
     template = skill / "assets/scaffold/AGENTS.harness.md"
-    block = core.render_agents_template(template, "light", ["docs"])
+    settings = core.Settings(profile="light", conventions=True, release=False)
+    block = core.render_agents_template(template, settings)
     if not enabled:
-        source = template.read_text(encoding="utf-8")
-        start = source.index(core.CONVENTIONS_START)
-        end = source.index(core.CONVENTIONS_END, start) + len(core.CONVENTIONS_END)
-        section = core._render_conventions(source[start:end] + "\n", ["docs"])
-        if not section or block.count(section) != 1:
-            raise ValueError("cannot isolate the convention route from the shared harness")
-        block = block.replace(section, "", 1)
+        marker = "\n### Convention guides\n"
+        start = block.index(marker) + 1
+        end = block.index("\n### ", start) + 1
+        block = block[:start] + block[end:]
     write(root, "AGENTS.md", read(root, "AGENTS.md").decode("utf-8") + "\n" + block)
     if not enabled:
         return

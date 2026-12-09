@@ -61,7 +61,10 @@ class ProjectConventionPreservationTests(unittest.TestCase):
         return result
 
     def invoke(self, mode, *, expected=0, cwd=None, extra=()):
-        args = [self.bash_bin, INSTALLER.as_posix(), mode, "--profile", "light", *extra]
+        args = [self.bash_bin, INSTALLER.as_posix(), mode]
+        if mode != "doctor":
+            args.extend(["--profile", "light"])
+        args.extend(extra)
         if mode in ("plan", "doctor", "verify"):
             args.append("--json")
         cp = subprocess.run(args, cwd=str(cwd or self.root), env=self.env,
@@ -152,7 +155,7 @@ class ProjectConventionPreservationTests(unittest.TestCase):
 
     def test_current_upgrade_preserves_file_bytes_and_mtimes(self):
         self.seed()
-        self.invoke("apply", extra=("--domains", "all"))
+        self.invoke("apply", extra=("--release",))
         before = self.snapshot()
         timestamps = {}
         for name, value in before.items():
@@ -172,7 +175,7 @@ class ProjectConventionPreservationTests(unittest.TestCase):
     def test_upgrade_refreshes_changed_bytes_and_repairs_unchanged_executable(self):
         self.seed()
         self.invoke("apply")
-        runtime = self.root / ".agents/tools/hooks/hook-paths.py"
+        runtime = self.root / ".agents/tools/hooks.py"
         expected = runtime.read_bytes()
         runtime.write_bytes(b"# outdated runtime\n")
         executable = self.root / ".agents/tools/generate-subagents.py"
