@@ -850,6 +850,21 @@ class SendPaneRouterTests(unittest.TestCase):
         self.assertIn("Line 5:", delivered)
         self.assertNotIn("Line 6:", delivered)
 
+        # Reusing a caller-owned spill directory must not change its permissions.
+        if os.name != "nt":
+            self.assertEqual(0o700, spill_dir.stat().st_mode & 0o777)
+            spill_dir.chmod(0o750)
+            res_existing = self.run_router(
+                "--name", "peer-agy", "--auto-file-pointer",
+                "--spill-bytes", "200", "--spill-dir", str(spill_dir),
+                "-", text=long_text,
+            )
+            self.assertEqual(0, res_existing.returncode, res_existing.stderr)
+            self.assertEqual(0o750, spill_dir.stat().st_mode & 0o777)
+            existing_spill = Path(json.loads(res_existing.stdout)["spilled_to"])
+            self.assertEqual(0o600, existing_spill.stat().st_mode & 0o777)
+            self.assertEqual(long_text, existing_spill.read_text(encoding="utf-8"))
+
         # Short message <= 200 bytes -> stays inline, no new spill file
         before_count = len(list(spill_dir.iterdir()))
         res_short = self.run_router(
