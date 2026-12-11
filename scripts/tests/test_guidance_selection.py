@@ -269,6 +269,35 @@ class V2SelectionAndMigrationTests(unittest.TestCase):
         verify = json.loads(self.run_cli("verify", "--json").stdout)
         self.assertTrue(verify["ok"], verify)
 
+    def test_verify_rejects_retired_lines_and_upgrade_preserves_project_rules(self):
+        self.run_cli("apply")
+        retired = {
+            ".gitignore": (".agent-scaffold-symlink-*/", "user-ignore/"),
+            ".gitattributes": (".agents/tools/*.sh text eol=lf", "*.custom binary"),
+        }
+        for path, (obsolete, custom) in retired.items():
+            with (self.repo / path).open("ab") as handle:
+                handle.write(f"{obsolete}\n{custom}\n".encode("utf-8"))
+
+        plan = json.loads(self.run_cli("plan", "--json").stdout)
+        self.assertTrue(plan["ok"], plan)
+        self.assertEqual(plan["apply_mode"], "upgrade")
+        before = {path: (self.repo / path).read_bytes() for path in retired}
+        verify = json.loads(self.run_cli("verify", "--json", expected=1).stdout)
+        self.assertFalse(verify["ok"], verify)
+        failures = {check["id"]: check for check in verify["checks"] if check["status"] == "fail"}
+        for path in retired:
+            self.assertEqual(failures[f"retired-lines.{path}"]["path"], path)
+            self.assertEqual((self.repo / path).read_bytes(), before[path])
+
+        self.run_cli("upgrade")
+        for path, (obsolete, custom) in retired.items():
+            lines = (self.repo / path).read_text(encoding="utf-8").splitlines()
+            self.assertNotIn(obsolete, lines)
+            self.assertIn(custom, lines)
+        verify = json.loads(self.run_cli("verify", "--json").stdout)
+        self.assertTrue(verify["ok"], verify)
+
     def test_v1_domains_none_and_legacy_scaffold_json_migration(self):
         self.seed_v1_scaffold(
             header="<!-- agent-scaffold:start (managed; edit outside) profile=light -->",
