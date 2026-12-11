@@ -1615,6 +1615,24 @@ def build_verify(
                 )
             )
 
+    # Match plan/upgrade's retired-line contract: verify must not certify incomplete migration.
+    for rel_target, r_lines in manifest.get("retired_lines", {}).items():
+        try:
+            lingering = present_retired_lines(target / rel_target, r_lines)
+        except CoreError as exc:
+            checks.append(check_record(f"retired-lines.{rel_target}", "fail", rel_target, f"replace non-regular {rel_target} with a regular file", detail=str(exc)))
+        else:
+            if lingering:
+                checks.append(
+                    check_record(
+                        f"retired-lines.{rel_target}",
+                        "fail",
+                        rel_target,
+                        "run agent-scaffold upgrade",
+                        detail=f"remove {len(lingering)} retired v1 line(s)",
+                    )
+                )
+
     checks.extend(line_endings_checks(target, [item["target"] for item in active_copy]))
 
     # Real symlinks

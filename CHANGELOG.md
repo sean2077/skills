@@ -46,6 +46,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Make `agent-scaffold verify` reject lingering v1 scaffold lines in `.gitignore` and `.gitattributes`, matching the existing plan/upgrade contract and preserving unrelated project rules during repair.
 - Default to standalone Feishu file messages for downloadable handoffs and distinguish message read-back, file integrity, and recipient client visibility.
 - Fix the direct Codex queue example's Bash quoting, clear inherited SQLite storage overrides or use the receiver's explicit `TARGET_CODEX_SQLITE_HOME` override, name the queue target variables, and exclude only the message argument from Windows Git Bash path conversion without changing queue semantics. Add the optional SQLite target to the sender's help.
 - Strip inherited `CLAUDECODE`, `CLAUDE_PID` and `CLAUDE_CODE_*` session state when `agent-executors` spawns an executor, so `wezterm cli spawn` environment forwarding no longer gives the executor the planner's child-session marker, session id, messaging socket or `CLAUDE_CODE_FORCE_SESSION_PERSISTENCE`; keep other `CLAUDE_*` configuration variables.
