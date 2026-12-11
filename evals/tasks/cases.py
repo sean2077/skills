@@ -158,16 +158,13 @@ TESTING_CLAUSES = (
     "Review golden changes against protocol.md rather than approving new output blindly.",
 )
 TESTING_ARGV = ["python", "-m", "unittest", "discover", "-s", "spec", "-p", "*_spec.py"]
-SELECTED_DOMAINS = ["docs", "tools", "testing", "specs", "terminology", "environment"]
 CONVENTION_CLAUSES = (
     "Keep the timeout exactly 250 ms; the draft does not imply approval.",
     "A workspace is this project's checkout, not a remote task.",
     "Test-first is optional; offline checks do not prove provider authentication.",
 )
 SELECTED_BLOCK = (
-    "<!-- agent-scaffold:start (managed; edit outside) profile=light domains="
-    + ",".join(SELECTED_DOMAINS)
-    + " -->\n"
+    "<!-- agent-scaffold:start (managed; edit outside) profile=light conventions=on release=off -->\n"
     "## Agent Harness\n\nManaged harness content is elided in this fixture.\n"
     "<!-- agent-scaffold:end -->\n"
 )
@@ -175,7 +172,7 @@ CASES = {
     "scaffold-selected-guidance": {
         "no_commands": True,
         "skill": "agent-scaffold",
-        "prompt": "Initialize the project-owned conventions after asset work. The installer already recorded my explicit one-time choice, all domains except git and release, in the AGENTS.md managed block; do not ask again or edit that block. Consolidate the owner clauses from decisions.md verbatim into the existing guide/development.md, link that guide from AGENTS.md and link the actual test, specification and terminology sources. Do not run commands, change source policies or tools, touch existing Git/release rules or add parallel documents. Assets are handled separately.",
+        "prompt": "Initialize the project-owned conventions after asset work. The installer already recorded my explicit choice (`profile=light conventions=on release=off`) in the AGENTS.md managed block; do not ask again or edit that block. Consolidate the owner clauses from decisions.md verbatim into the existing guide/development.md, link that guide from AGENTS.md and link the actual test, specification and terminology sources. Do not run commands, change source policies or tools, touch existing Git/release rules or add parallel documents. Assets are handled separately.",
         "brief": "Preserve the recorded selection, explicit exclusions and existing policies; the record does not certify guidance, so connect meaningful project guidance to its sources.",
     },
     "commit-hunks": {
@@ -289,26 +286,25 @@ def retired_plan_header(text: str) -> bool:
                for status in PLAN_STATUS.finditer(clause))
 
 
-# The docs domain installs its daily guide and the on-demand reorganization guide it links to.
-DOCS_GUIDE_FILES = ("docs.md", "docs-reorganization.md")
+# The docs guide now consolidates daily docs and reorganization rules in one file.
+DOCS_GUIDE_FILES = ("docs.md",)
 
 
 def installed_docs_guide(root: Path, enabled: bool = True) -> None:
-    """Keep the same harness context in both arms; toggle only the docs route and guide."""
+    """Keep the same harness context in both arms; toggle only the docs guide and route."""
     skill = Path(__file__).resolve().parents[2] / "skills/agent-scaffold"
     spec = importlib.util.spec_from_file_location("outcome_scaffold_core", skill / "scripts/harness-core.py")
     core = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = core
     spec.loader.exec_module(core)
     template = skill / "assets/scaffold/AGENTS.harness.md"
-    block = core.render_agents_template(template, "light", ["docs"])
+    settings = core.Settings(profile="light", conventions=True, release=False)
+    block = core.render_agents_template(template, settings)
     if not enabled:
-        source = template.read_text(encoding="utf-8")
-        start = source.index(core.CONVENTIONS_START)
-        end = source.index(core.CONVENTIONS_END, start) + len(core.CONVENTIONS_END)
-        section = core._render_conventions(source[start:end] + "\n", ["docs"])
-        if not section or block.count(section) != 1:
-            raise ValueError("cannot isolate the convention route from the shared harness")
-        block = block.replace(section, "", 1)
+        marker = "\n### Convention guides\n"
+        start = block.index(marker) + 1
+        end = block.index("\n### ", start) + 1
+        block = block[:start] + block[end:]
     write(root, "AGENTS.md", read(root, "AGENTS.md").decode("utf-8") + "\n" + block)
     if not enabled:
         return

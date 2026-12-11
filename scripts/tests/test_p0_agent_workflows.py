@@ -64,7 +64,7 @@ def init_repo(path: Path) -> str:
 # and Python 3.8's POSIX `rmtree` lists a directory before removing each entry, so
 # an entry that appears in that window makes the final `rmdir` report ENOTEMPTY.
 # The assertions have already run by then, so retry a bounded number of times
-# (the mitigation `worktree.sh` uses for the same removal race) instead of failing
+# (the mitigation `worktree.py` uses for the same removal race) instead of failing
 # a passing test; a tree that is really not removable still raises.
 TRANSIENT_REMOVAL_ERRNOS = (errno.ENOTEMPTY, errno.EBUSY)
 REMOVAL_ATTEMPTS = 3

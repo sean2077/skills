@@ -33,21 +33,17 @@ A host-facing symlink or generated file derived from a **Source** and not edited
 _Avoid_: copy, mirror
 
 **Scaffold runtime**:
-Runtime files installed and refreshed by **agent-scaffold** rather than edited in the target repository. Some, such as `.agents/tools/release/`, are installed only for a selected **Convention domain**.
+Pure-Python runtime files and convention guides installed and refreshed by **agent-scaffold** under `.agents/tools/` and `.agents/conventions/` rather than edited in the target repository. Optional components such as `.agents/tools/release/` are installed when `release=on`.
 _Avoid_: project tooling, harness source
 
 ### Project conventions
 
-**Convention domain**:
-One named area of project guidance that a full **agent-scaffold** setup can establish and maintain: `docs`, `tools`, `testing`, `specs`, `terminology`, `git`, `release`, or `environment`. Selecting a domain scopes guidance coverage; it grants no new policy, tooling, or publication authority.
-_Avoid_: feature flag, module
-
-**Convention selection**:
-The accepted list of **Convention domains** recorded by the `domains=` field of the managed `AGENTS.md` opening comment and reused on later updates. `none` is a choice of none; an absent record is pending. Earlier releases used `.agents/scaffold.json`, which upgrade folds into the same comment. It records scope, not completed guidance. The report field `guidance_selection` keeps its compatibility name.
+**Feature switches**:
+The `profile=default|light`, `conventions=on|off`, and `release=on|off` fields in the managed `AGENTS.md` opening comment. Fresh installs default to `profile=default conventions=on release=off`; `upgrade` migrates legacy v1 `domains=` and `.agents/scaffold.json` records into these fields automatically. They record installed asset scope, not completed project-specific guidance.
 _Avoid_: completion record, settings file
 
 **Convention guide**:
-The generic daily guide for one selected **Convention domain**, installed by **agent-scaffold** at `.agents/conventions/<domain>.md` (release: `.agents/tools/release/README.md`) and routed from the managed `AGENTS.md` block. A guide may link an installed task-time companion for rarer work, such as `docs-reorganization.md` for `docs`. It is scaffold runtime refreshed on upgrade; project documentation wins where more specific and holds project facts.
+A generic daily guide installed by **agent-scaffold** under `.agents/conventions/` (or `.agents/tools/release/README.md` with companion `reference.md` when `release=on`) and routed from the managed `AGENTS.md` block. It is scaffold runtime refreshed on upgrade; project documentation wins where more specific and holds project facts.
 _Avoid_: project guide, template
 
 ### Agent authority

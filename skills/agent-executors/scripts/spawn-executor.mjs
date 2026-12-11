@@ -35,12 +35,15 @@ const DIALOG_HINT_PATTERNS = [
 
 const usage = [
   'Usage: node spawn-executor.mjs --cwd <checkout> --title "<tab title>"',
-  "         [--harness claude|agy] [--profile deepseek|default|<settings_path>]",
+  "         [--harness claude|agy] [--profile default|deepseek|<settings_path>]",
   "         [--effort <level>] [--model <id>] [--permission-mode yolo|default|acceptEdits|plan]",
   "         [--name <session_name>] [--planner-pane <id>] [--planner-socket <sock>]",
   '         [--task "<brief>" | --task-file <abs_path> | -]',
   "         [--reply-to-self | --reply-to-pane <id>] [--result-file <abs_path>]",
   "         [--ready-timeout-ms <ms, default 15000>] [--keep-shell] [--quiet|-q]",
+  "         [-- <program> [arg...]]",
+  "The default Claude launch uses local settings. After --, give the executor command and its leading",
+  "arguments. It overrides CLAUDE_BIN / AGY_BIN and receives the selected harness flags at the end.",
   "Spawns an interactive executor tab in the planner's WezTerm window, verifies placement & TUI readiness,",
   "optionally arms a one-shot callback and delivers the first task, returning 1 compact status line.",
 ].join("\n");
@@ -87,7 +90,8 @@ async function loadMessagingHelpers(env = process.env, homeDir = os.homedir()) {
 }
 
 function psQuote(value) {
-  return `'${String(value).replace(/'/g, "''")}'`;
+  // PowerShell also accepts typographic single quotes as string delimiters.
+  return `'${String(value).replace(/['\u2018-\u201b]/g, "$&$&")}'`;
 }
 
 function joinHomePath(homeDir, segments, platform) {
@@ -110,7 +114,8 @@ function expandProfilePath(profile, homeDir, platform) {
 
 export function buildCleanLaunchArgv({
   harness = "claude",
-  profile = "deepseek",
+  profile = "default",
+  commandArgv = null,
   effort = undefined,
   model = null,
   permissionMode = "yolo",
@@ -129,11 +134,15 @@ export function buildCleanLaunchArgv({
     throw new Error(`Unsupported permission mode: ${permissionMode}`);
   }
 
-  const targetArgv = [];
+  if (commandArgv !== null && (!Array.isArray(commandArgv) || typeof commandArgv[0] !== "string" || !commandArgv[0].trim())) {
+    throw new Error("Expected an executor program after --");
+  }
+  const envBin = harness === "claude" ? env?.CLAUDE_BIN : env?.AGY_BIN;
+  const fallbackBin = harness === "claude" ? "claude" : (platform === "win32" ? "agy.exe" : "agy");
+  const defaultBin = (harness === "claude" ? claudeBin : agyBin) || (typeof envBin === "string" && envBin.trim() ? envBin : fallbackBin);
+  const targetArgv = commandArgv === null ? [defaultBin] : commandArgv.map(String);
   if (harness === "claude") {
-    const prog = claudeBin || env?.CLAUDE_BIN || "claude";
-    targetArgv.push(prog);
-    const settingsPath = expandProfilePath(profile ?? "deepseek", homeDir, platform);
+    const settingsPath = expandProfilePath(profile ?? "default", homeDir, platform);
     if (settingsPath) {
       targetArgv.push("--settings", settingsPath);
     }
@@ -153,8 +162,6 @@ export function buildCleanLaunchArgv({
       targetArgv.push("-n", String(name));
     }
   } else {
-    const prog = agyBin || env?.AGY_BIN || (platform === "win32" ? "agy.exe" : "agy");
-    targetArgv.push(prog);
     if (permissionMode === "yolo") {
       targetArgv.push("--dangerously-skip-permissions");
     } else if (permissionMode === "acceptEdits") {
@@ -240,7 +247,8 @@ export function parseArgs(argv) {
   let cwd = null;
   let title = null;
   let harness = "claude";
-  let profile = "deepseek";
+  let profile = "default";
+  let commandArgv = null;
   let effort = undefined;
   let model = null;
   let permissionMode = "yolo";
@@ -270,7 +278,14 @@ export function parseArgs(argv) {
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
-    if (arg === "--help" || arg === "-h") {
+    if (arg === "--") {
+      if (help) break;
+      commandArgv = argv.slice(i + 1);
+      if (typeof commandArgv[0] !== "string" || !commandArgv[0].trim()) {
+        return { error: "Expected an executor program after --" };
+      }
+      break;
+    } else if (arg === "--help" || arg === "-h") {
       help = true;
     } else if (arg === "-") {
       taskFromStdin = true;
@@ -370,6 +385,7 @@ export function parseArgs(argv) {
     title,
     harness,
     profile,
+    commandArgv,
     effort,
     model,
     permissionMode,
@@ -693,18 +709,28 @@ async function runCli() {
     const plannerWindowId = String(plannerInfo.window_id);
 
     // Step 2: Build clean-environment launch argv.
-    const launchArgv = buildCleanLaunchArgv({
-      harness: opts.harness,
-      profile: opts.profile,
-      effort: opts.effort,
-      model: opts.model,
-      permissionMode: opts.permissionMode,
-      name: opts.name,
-      keepShell: opts.keepShell,
-      platform: process.platform,
-      homeDir: os.homedir(),
-      env: process.env,
-    });
+    let launchArgv;
+    try {
+      launchArgv = buildCleanLaunchArgv({
+        harness: opts.harness,
+        profile: opts.profile,
+        commandArgv: opts.commandArgv,
+        effort: opts.effort,
+        model: opts.model,
+        permissionMode: opts.permissionMode,
+        name: opts.name,
+        keepShell: opts.keepShell,
+        platform: process.platform,
+        homeDir: os.homedir(),
+        env: process.env,
+      });
+    } catch (err) {
+      return {
+        exitCode: 1,
+        payload: { status: "error", message: err?.message || "Invalid launch arguments" },
+        opts,
+      };
+    }
 
     // Step 3: Spawn executor tab in the same window.
     const startedAt = Date.now();

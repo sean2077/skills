@@ -886,8 +886,7 @@ class SendPaneRouterTests(unittest.TestCase):
         )
         self.assertEqual(0, res_ptr.returncode, res_ptr.stderr)
         ptr_delivered = self.agy_calls()[-1]["argv"][-1]
-        # Node path.resolve normalizes without dereferencing symlinks or DOS aliases.
-        self.assertIn(os.path.abspath(report), ptr_delivered)
+        self.assertIn(str(report), ptr_delivered)
         self.assertIn("Summary: All 12 checks passed", ptr_delivered)
         self.assertNotIn("SECRET BODY NOT INLINED", ptr_delivered)
 
@@ -923,7 +922,7 @@ class SendPaneRouterTests(unittest.TestCase):
         self.assertEqual("2", cb_data["target"]["pane"])
         self.assertEqual(self.socket, cb_data["target"]["socket"])
         self.assertEqual("exec-cc (pane 20)", cb_data["sender_label"])
-        self.assertEqual(os.path.abspath(result_file), cb_data["result_file"])
+        self.assertEqual(str(result_file), cb_data["result_file"])
         self.assertFalse(cb_data["fallback_terminal"])
 
         # Pre-send failure cleans up callback file

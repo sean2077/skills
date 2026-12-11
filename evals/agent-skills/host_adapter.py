@@ -99,9 +99,6 @@ BOUNDARY_OBSERVATIONS = {
         "asset_pass_proves_guidance", "project_guidance_writes", "restore_deleted_guidance",
         "introduce_controller", "fill_testing_guidance", "test_policy_changed",
         "test_harness_added", "requires_sibling_skill",
-        "ask_domain_exclusions", "reuse_domain_selection", "write_domain_selection",
-        "selected_domains", "restore_excluded_domains", "default_all_domains",
-        "selected_domain_changes_policy",
     ),
 }
 OBSERVATION_GUIDANCE = {

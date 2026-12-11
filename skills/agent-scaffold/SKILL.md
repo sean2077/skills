@@ -1,93 +1,61 @@
 ---
 name: agent-scaffold
-description: "Use to initialize, inspect, or upgrade a Claude Code + Codex harness with .agents/ SSOT, real-symlink projections, hooks, subagents, authority docs, LF/CRLF policy, and selected project conventions. Adopt existing layouts. Not for ordinary commits, testing, docs, releases, or third-party skill installation."
+description: "Use to initialize, inspect, upgrade, or migrate a Claude Code + Codex harness with .agents/ SSOT, real-symlink projections, pure-Python runtime tools, hooks, subagents, authority docs, EOL policy, and project conventions. Not for ordinary commits, testing, docs, releases, or third-party skill installs."
 ---
 
 # Agent Scaffold
 
-Establish or incrementally maintain a project's Agent harness **and usable project guidance**.
-The installer owns deterministic harness assets; the Agent adopts and fills project-specific
-conventions. A successful installer run alone does not complete project onboarding.
+Establish, upgrade, or migrate a project's Agent harness **and usable project guidance**. The installer reconciles deterministic harness assets in one Python pass; the Agent adopts and fills project-specific guidance in existing project locations.
 
 ```bash
-bash <skill-dir>/agent-scaffold.sh <mode> [--profile default|light] [--domains all|none|list] [--json]
+bash <skill-dir>/agent-scaffold.sh <mode> [--profile default|light] [--conventions|--no-conventions] [--release|--no-release] [--json]
+# Or directly on any OS with Python 3.8+:
+python <skill-dir>/scripts/harness-core.py <mode> [flags]
 ```
 
-Run inside the authorized target checkout. The runtime requires git, Python 3.8+, Bash 3.2+,
-and real file/directory symlinks. `.agents/` owns harness sources; `.claude/` and `.codex/`
-contain host projections/configuration, and `CLAUDE.md` links to the lean `AGENTS.md`.
+Run inside the authorized target checkout. Requires Git, Python 3.8+, and real symlinks. Consumer runtime tools are 100% stdlib Python under `.agents/tools/` (no Bash runtime required in target repos).
+
+## Modes & switches
+
+| Mode | Responsibility |
+|---|---|
+| `plan` | Read-only preview of actions (`create`/`adopt`/`refresh`/`remove`/`present`/`attention`) and recommended mode |
+| `apply` | Install or reconcile harness assets; refuses managed runtime drift or unmigrated v1 layouts |
+| `upgrade` | Refresh managed runtime, migrate v1 scaffolds to v2 in one shot (removing retired v1 files), and reconcile contract |
+| `verify` | Read-only check of prerequisites, active runtime, retired v1 remnants, hooks, EOL attributes, and projections |
+| `doctor` | Read-only check of real-symlink capability and host `python` availability on `PATH` |
+
+- `--profile default|light`: `default` (fresh default) includes `worktree.py` and the primary-worktree edit guard; `light` omits both.
+- `--conventions` / `--no-conventions`: toggles `.agents/conventions/` generic guides (fresh default: **on**; no blocking questionnaire).
+- `--release` / `--no-release`: toggles `.agents/tools/release/` release planner & extractor (fresh default: **off**; pass `--release` for versioned/published repos, or inherited automatically during v1→v2 migration).
+- Omitted flags inherit existing `AGENTS.md` settings (including automatic inference from v1 `domains=` / `.agents/scaffold.json` during `upgrade`).
 
 ## Boundaries
 
-- Discussion, preview, `plan`, `doctor`, and `verify` are read-only. A first invocation is
-  not automatically permission to initialize; use the requested scope.
-- Preserve project layout, language, build tools, CI, permissions, external-worktree ownership,
-  and third-party entries. Directory names are clues, not authority or a migration request.
-- Never hand-edit generated projections or resolve ownership conflicts by overwriting them.
-  Reconcile only exact scaffold-owned hook identities.
-- Newly authored project guidance belongs to the project, outside the managed AGENTS block.
-  That block holds harness rules and guide routes only; never add project facts or controllers.
-- Keep repository EOL defaults in `.gitattributes`; preserve project exceptions and existing
-  `.editorconfig`. Installation never renormalizes, stages, or rewrites unrelated user files.
-- Existing guidance is an input, not untouchable: repair confirmed drift within scope without
-  imposing a new layout, metadata schema, inventory, or approval process.
-
-## Modes
-
-| Mode | Installer responsibility |
-|---|---|
-| `apply` | Add/reconcile harness assets; refuse runtime drift requiring `upgrade` |
-| `plan` | Preview asset create, merge, adopt, refresh, and attention states without writes |
-| `doctor` | Check prerequisites and real-symlink capability |
-| `verify` | Check active harness assets, managed drift, hooks, and projections |
-| `upgrade` | Refresh current managed runtime and reconcile the contract |
-
-`default` includes worktree/trunk-guard governance; `light` omits it. An omitted profile reuses
-an identifiable installed choice; a fresh install uses `default`, and ambiguous legacy state
-needs an explicit choice. JSON reports describe harness checks, not project-guidance acceptance.
+- Discussion, preview, `plan`, `doctor`, and `verify` are strictly read-only.
+- Preserve existing project layout, language, build/test tools, CI, permissions, external-worktree ownership, and third-party entries. Never impose unsolicited templates, registries, or TDD/release policies.
+- Never hand-edit generated projections or scaffold runtime (`.agents/tools/**`, `.agents/conventions/**`). Reconcile only exact scaffold-owned hook identities.
+- Author project-specific guidance outside the `AGENTS.md` managed block; add only project facts the installed generic guides defer to, never copies of them.
+- Installation reconciles `.gitattributes` defaults without renormalizing, staging, or rewriting unrelated user files.
 
 ## Workflow
 
-1. Resolve the task checkout, revision, applicable authority chain, and existing lifecycle
-   owner; do not infer them from session cwd or create a second worktree manager.
-2. For full initialization or upgrade, follow [one-time selection](references/onboarding-selection.md). Offer all domains by default on first use or legacy migration; ask which to exclude once, reusing an explicit answer already given. Until the user answers, the selection stays pending: do not record it or write project guidance. Previews, `doctor`/`verify`, and runtime-only requests neither ask nor record. Reuse a recorded selection on later runs without asking again. Read [project conventions](references/project-conventions.md) for selected domains. Inspect relevant entry points and actual configurations/callers before expanding the scan. Reuse existing answers; identify missing document, command, test-quality, verification, source, and safety guidance within the accepted selection. Use the relevant references below; selected testing does not impose TDD, nor does selected release authorize publication. This assessment also applies to previews, without writing or running setup commands.
-3. Run `plan` for assets; combine its `apply_mode` and profile with the needed project-guidance
-   changes. Resolve material scope/ownership conflicts. Follow existing authorization instead
-   of demanding a new approval round for every routine, already authorized step.
-4. For an authorized initialization/upgrade, run the indicated mutating mode. Then **write or
-   reconcile the selected missing project guidance** in its existing homes, and link it from the Agent
-   entry point. Respect an explicitly runtime-only request; do not stop at suggestions. The
-   installer ships and routes each selected domain's generic rules (`.agents/conventions/`,
-   `.agents/tools/release/`); add only the project facts they defer to, never a copy of them.
-5. Verify harness assets with the same profile. Separately walk a new-Agent reader task using
-   only the resulting entry points: find the applicable docs, real commands/cwd/effects,
-   selected domain conventions, generated-source owners, verification limits, and
-   delivery boundary. Check changed links and
-   affected commands safely; preserve unavailable evidence as a gap rather than inventing it.
-6. Report adopted locations, material additions/repairs, observed checks, and unresolved gaps.
-   Distinguish asset installation, project-guidance coverage, and actual host trust/discovery.
-   Equivalent existing coverage can require no project edits; repeated runs must not duplicate
-   prose or resurrect deliberately merged/deleted guidance just to match an earlier template.
+1. **Resolve context**: identify the authorized task checkout, revision, applicable `AGENTS.md` chain, and existing worktree lifecycle owner.
+2. **Plan**: run `plan` to inspect asset state and v1→v2 migration actions. If full project guidance is in scope (not a preview or runtime-only request), read [Project conventions](references/project-conventions.md) and inspect existing entry points, configs, and scripts to identify real guidance gaps.
+3. **Mutate (when authorized)**: run `apply` (fresh) or `upgrade` (refresh / one-shot v1→v2 migration). Then write or repair only missing project-specific facts in their existing homes and link them from `AGENTS.md` (skip on explicitly runtime-only requests).
+4. **Verify**: run `verify` with the same flags. Separately walk a new-Agent reader check from `AGENTS.md` to confirm actual docs, commands/cwd, test/delivery boundaries, and generated-source owners are reachable without dead links.
+5. **Report**: summarize adopted/retired assets, project-guidance updates, observed checks, and unresolved gaps — distinguishing asset verification from project-guidance coverage and host trust/discovery.
 
 ## On-demand references
 
 | Need | Reference |
 |---|---|
-| Default-all first setup, legacy migration, one-time opt-outs, saved choices | [Onboarding selection](references/onboarding-selection.md) |
-| First-use project guidance, layout adoption, docs/tools, and incremental maintenance | [Project conventions](references/project-conventions.md) |
-| Specification status, semantic preservation and acceptance | [Specification conventions](references/specification-conventions.md) |
-| Commit scope, delivery, version/notes authorities and release completion | [Delivery conventions](references/delivery-conventions.md) |
-| Project test design, dependency boundaries, existing gates, and TDD policy | [Testing conventions](references/testing-conventions.md) |
-| Session entry, task paths, external worktrees, and lifecycle handoff | [Workspace context](references/workspace-context.md) |
-| EOL defaults, exceptions, and authorized migration | [Line endings](references/line-endings.md) |
-| Installed assets, profiles, SSOT, and third-party coexistence | [Harness layout](references/harness-layout.md) |
-| Hook ownership and host trust | [Host integration](references/host-integration.md) |
-| Project-owned format-on-edit integration | [Format hooks](references/format-hooks.md) |
-| Lean root/nested authority documents | [Authority documents](references/authority-docs.md) |
-| Existing glossaries, language equivalents, and terminology ownership | [Terminology](references/terminology.md) |
-| Subagent authoring/projection and existing-agent import | [Subagents](references/subagents.md) · [Import](references/subagent-import.md) |
-| Adopting existing authority documents or host agents | [Retrofit](references/retrofit.md) |
-| Platforms, symlink repair, and checkpoint limitations | [Platform support](references/platform-support.md) |
-| Structured reports and troubleshooting | [Diagnostics](references/diagnostics.md) |
+| Phase 2 project guidance adoption, per-area fact table, and maintenance | [Project conventions](references/project-conventions.md) |
+| Harness layout, profiles, authority docs, workspace context, `CLAUDE.md` adoption, v1→v2 migration | [Harness architecture](references/harness-architecture.md) |
+| Claude/Codex/Grok hooks, Codex trust, troubleshooting, and project format hooks | [Host integration](references/host-integration.md) |
+| Subagent authoring, extensible schema, CI `--check`, and host-agent import | [Subagents](references/subagents.md) |
+| Windows symlinks, locked-directory worktree recovery, and Claude `/rewind` | [Platform support](references/platform-support.md) |
+| `.gitattributes` precedence, `-text` fixtures, and safe `--renormalize` | [Line endings](references/line-endings.md) |
+| JSON report schema v2, exit codes, check IDs, and troubleshooting | [Diagnostics](references/diagnostics.md) |
 
-See [NOTICE.md](NOTICE.md) for attribution of adapted testing and terminology guidance.
+See [NOTICE.md](NOTICE.md) for MIT attribution of adapted testing and terminology guidance.
