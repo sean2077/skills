@@ -11,7 +11,7 @@ Spawn Claude Code (default) or `agy` in a separate, user-visible WezTerm tab whi
 
 - **Explicit user invocation only:** Activate only when the user explicitly invokes `/agent-executors` / `$agent-executors` or directly asks to open a WezTerm executor tab. Never auto-trigger on ordinary, multi-turn, or cross-harness tasks — default to native subagents unless the user explicitly asks for a visible executor tab.
 - **Once explicitly chosen, do not downgrade:** Open a real interactive WezTerm tab — never silently substitute subagents, background jobs, or `screen`/`tmux`.
-- **Host-side enforcement:** Codex loads `agents/openai.yaml` (`policy.allow_implicit_invocation: false`) to block implicit matching. In Claude Code, use local `/skills` (`user-only`) or `skillOverrides` (`"user-invocable-only"`) rather than adding non-standard frontmatter.
+- **Host-side enforcement:** Codex blocks implicit matching via `agents/openai.yaml` (`policy.allow_implicit_invocation: false`); use `$agent-executors` to load it explicitly. For a directly installed Claude Code skill, use `/skills` (`user-only`) or `skillOverrides` (`"user-invocable-only"`). Claude Code plugin skills ignore `skillOverrides`; manage plugin availability via `/plugin`. Use a direct installation when per-skill host enforcement is required. Do not rely on the instruction-only boundary as a host gate.
 - **Planner/reviewer** (this session): scope, write briefs, decide, verify independently. Do not implement or mutate devices.
 - **Executor**: interactive WezTerm tab that reads the brief, implements, tests, and reports.
 
