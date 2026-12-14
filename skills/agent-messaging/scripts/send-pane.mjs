@@ -18,6 +18,7 @@ import {
   extractLastAssistantText,
   instanceKeyFromSocket,
   listRegisteredPanes,
+  registerSelfPane,
   resolvePaneTarget,
   sanitizePaneRecord,
 } from "./pane-registry.mjs";
@@ -33,7 +34,7 @@ const usage = [
   "         [--from-transcript [--transcript-path <path>]]",
   "         [--file-pointer <path> [--summary <text>]]",
   "         [--auto-file-pointer [--spill-bytes <N>] [--spill-dir <dir>]]",
-  "         [--arm-reply-to <pane_id> [--reply-socket <sock>] [--result-file <path>]]",
+  "         [--arm-reply-to <pane_id> | --arm-reply-self [--reply-socket <sock>] [--result-file <path>]]",
   "         [--quiet|-q] [UTF8_FILE|-]",
   "       node send-pane.mjs (--list | --peers) [--socket <sock>] [--quiet|-q]",
   "Routes in-process via native IPC first (Claude Code inbox / Antigravity agentapi).",
@@ -59,6 +60,7 @@ function parseArgs(argv) {
   let spillBytes = DEFAULT_SPILL_BYTES;
   let spillDir = null;
   let armReplyTo = null;
+  let armReplySelf = false;
   let replySocket = null;
   let resultFile = null;
   let quiet = false;
@@ -151,6 +153,8 @@ function parseArgs(argv) {
       if (r.error) return { error: r.error };
       spillDir = r.value;
       i = r.nextIdx;
+    } else if (arg === "--arm-reply-self") {
+      armReplySelf = true;
     } else if (arg === "--arm-reply-to" || arg.startsWith("--arm-reply-to=")) {
       const r = readOptValue(arg, i, "--arm-reply-to");
       if (r.error) return { error: r.error };
@@ -193,6 +197,7 @@ function parseArgs(argv) {
     spillBytes,
     spillDir,
     armReplyTo,
+    armReplySelf,
     replySocket,
     resultFile,
     quiet,
@@ -391,6 +396,7 @@ async function runCli() {
       opts.filePointer !== null ||
       opts.autoFilePointer ||
       opts.armReplyTo !== null ||
+      opts.armReplySelf ||
       opts.positional.length > 0
     ) {
       return { exitCode: 1, payload: { status: "not_sent", message: usage }, opts };
@@ -416,6 +422,13 @@ async function runCli() {
   if (opts.pane !== null && !/^\d+$/.test(opts.pane)) {
     return { exitCode: 1, payload: { status: "not_sent", message: "Require numeric --pane <id>" }, opts };
   }
+  if (opts.armReplyTo !== null && opts.armReplySelf) {
+    return {
+      exitCode: 1,
+      payload: { status: "not_sent", message: "Specify at most one of --arm-reply-to or --arm-reply-self" },
+      opts,
+    };
+  }
   if (opts.armReplyTo !== null && !/^\d+$/.test(opts.armReplyTo)) {
     return {
       exitCode: 1,
@@ -423,7 +436,7 @@ async function runCli() {
       opts,
     };
   }
-  if (opts.checkOnly && (opts.positional.length > 0 || opts.fromTranscript || opts.filePointer !== null || opts.armReplyTo !== null)) {
+  if (opts.checkOnly && (opts.positional.length > 0 || opts.fromTranscript || opts.filePointer !== null || opts.armReplyTo !== null || opts.armReplySelf)) {
     return { exitCode: 1, payload: { status: "not_sent", message: usage }, opts };
   }
   if (opts.positional.length > 1) {
@@ -527,7 +540,7 @@ async function runCli() {
       messageText = `[Full message (${rawBytes} bytes) saved to: ${spilledTo}]\nSummary:\n${summaryText}`;
     }
 
-    if (opts.armReplyTo !== null) {
+    if (opts.armReplyTo !== null || opts.armReplySelf) {
       const replySock =
         opts.replySocket ||
         process.env.WEZTERM_UNIX_SOCKET ||
@@ -541,6 +554,44 @@ async function runCli() {
           : opts.pane
             ? `pane ${opts.pane}`
             : "peer";
+      let cbTarget;
+      if (opts.armReplySelf) {
+        const selfSession =
+          process.env.ANTIGRAVITY_CONVERSATION_ID ||
+          process.env.CLAUDE_CODE_SESSION_ID ||
+          resolvedSelf?.session_id ||
+          "";
+        const selfPane =
+          process.env.WEZTERM_PANE ||
+          (resolvedSelf?.pane_id !== null && resolvedSelf?.pane_id !== undefined ? String(resolvedSelf.pane_id) : "");
+        if (!selfSession && !selfPane) {
+          return {
+            ok: false,
+            result: {
+              exitCode: 1,
+              payload: {
+                status: "not_sent",
+                message: "Cannot arm --arm-reply-self without a detectable sender session ID or WezTerm pane",
+              },
+              opts,
+            },
+          };
+        }
+        // Prefer session targeting when available so non-WezTerm receivers (e.g. Codex Desktop) route back natively.
+        cbTarget = {
+          pane: selfSession ? "" : selfPane,
+          socket: selfSession ? "" : replySock,
+          session: selfSession,
+          name: "",
+        };
+      } else {
+        cbTarget = {
+          pane: String(opts.armReplyTo),
+          socket: replySock,
+          session: "",
+          name: "",
+        };
+      }
       try {
         const armed = armAgentCallback({
           ...(record?.session_id
@@ -549,12 +600,7 @@ async function runCli() {
                 instanceKey: targetSocket ? instanceKeyFromSocket(targetSocket, process.platform) : null,
                 paneId: opts.pane,
               }),
-          target: {
-            pane: String(opts.armReplyTo),
-            socket: replySock,
-            session: "",
-            name: "",
-          },
+          target: cbTarget,
           senderLabel: label,
           resultFile: opts.resultFile ? path.resolve(opts.resultFile) : "",
           fallbackTerminal: opts.fallbackTerminal,
@@ -601,16 +647,60 @@ async function runCli() {
     return { ...res, opts };
   };
 
+  let resolvedSelf = null;
   let resolvedSelfSocket = null;
 
+  // Fail-open self-registration when invoked from a live agy/claude tool shell
+  // that carries native credentials (e.g. agy run_command has ANTIGRAVITY_LS_ADDRESS/CSRF_TOKEN
+  // whereas lifecycle hooks may not). Skipped on read-only --check.
+  if (!opts.checkOnly && !process.env.AGENT_PANES_DISABLE_SELF_REGISTER) {
+    try {
+      registerSelfPane({ requireNativeCreds: true });
+    } catch {
+      // Never block message delivery on best-effort self-registration.
+    }
+  }
+
   try {
-    const resolved = resolvePaneTarget({
+    let resolved = resolvePaneTarget({
       pane: opts.pane,
       name: opts.name,
       sessionId: opts.sessionId,
       socket: opts.socket,
+      includeStaleRecords: true,
     });
+    resolvedSelf = resolved.self || null;
     resolvedSelfSocket = resolved.self?.wezterm_socket || null;
+
+    // Live-server rescue for stale-PID agy records (e.g. Windows hook recorded wrapper shell PID
+    // or agy self-updated): if exactly one stale agy record has native LS credentials, probe
+    // GetConversation with a short bounded timeout before declaring not_found.
+    if (!resolved.ok && resolved.reason === "not_found" && resolved.stale_records?.length === 1) {
+      const stale = resolved.stale_records[0];
+      const staleLs = stale.native?.ls_address;
+      const staleCsrf = stale.native?.csrf_token;
+      const staleConv = stale.native?.conversation_id || stale.session_id;
+      if (stale.harness === "agy" && staleLs && staleCsrf && staleConv) {
+        secrets.push(staleCsrf);
+        const { parseAgyProbeTimeout, probeAgyConversation } = await import("./send-agy.mjs");
+        const probeController = new AbortController();
+        const abortProbe = () => probeController.abort();
+        signalController.activeChild = { kill: abortProbe, stop: abortProbe };
+        const probe = await probeAgyConversation({
+          lsAddress: staleLs,
+          csrfToken: staleCsrf,
+          conversationId: staleConv,
+          timeoutMs: parseAgyProbeTimeout(800, process.env),
+          abortSignal: probeController.signal,
+          extraSecrets: secrets,
+          env: process.env,
+        });
+        signalController.activeChild = null;
+        if (probe.ok && (!stale.session_id || probe.conversationId === stale.session_id)) {
+          resolved = { ok: true, record: stale, self: resolved.self };
+        }
+      }
+    }
 
     if (!resolved.ok) {
       if (resolved.reason === "not_found" && opts.pane !== null && opts.fallbackTerminal) {
@@ -652,6 +742,7 @@ async function runCli() {
           status: "not_sent",
           reason: resolved.reason,
           ...(resolved.matches ? { matches: resolved.matches } : {}),
+          ...(resolved.stale_registration ? { stale_registration: true, stale_matches: resolved.stale_matches } : {}),
           message: resolved.message,
         },
       });
@@ -1035,12 +1126,13 @@ async function runCli() {
         payload: {
           status: "not_sent",
           reason: "native_unavailable",
+          detail: "missing_agy_ls_credentials",
           route: "agy",
           harness: "agy",
           pane_id: record.pane_id,
           session_id: record.session_id,
           session_name: record.session_name,
-          message: "Target agy pane lacks native credentials; pass --fallback-terminal to use WezTerm fallback",
+          message: "Target agy pane lacks native LS credentials (run `node pane-registry.mjs register-self` in the target agy session, or pass --fallback-terminal)",
         },
       });
     }

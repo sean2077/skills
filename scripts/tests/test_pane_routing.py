@@ -992,6 +992,175 @@ class SendPaneRouterTests(unittest.TestCase):
         self.assertEqual(str(fake_wez), data["resolvedFromDir"])
         self.assertIn("wezterm", data["resolvedFallback"])
 
+    def test_detect_host_pid_and_register_self_pane_merges_agy_credentials(self):
+        dead_pid = get_dead_pid()
+        live_pid = os.getpid()
+        sock = "/run/user/1000/wezterm/gui-sock-self"
+        # Seed a stale-PID agy record missing ls_address/csrf_token (simulating Windows cmd.exe hook bug).
+        seed_dir = self.panes_dir / "gui-sock-self"
+        seed_dir.mkdir(parents=True, exist_ok=True)
+        (seed_dir / "3.json").write_text(json.dumps({
+            "version": 1, "harness": "agy", "pane_id": "3",
+            "wezterm_socket": sock, "instance_key": "gui-sock-self",
+            "pid": dead_pid, "cwd": "/repo", "session_id": "agy-self-3",
+            "session_name": "planner-agy", "updated_at": 100,
+            "native": {"conversation_id": "agy-self-3"},
+            "workspace_vars": True,
+        }), encoding="utf-8")
+        out = subprocess.run(
+            [
+                NODE,
+                "--input-type=module",
+                "-e",
+                f"""
+                import * as reg from {json.dumps(REGISTRY.as_uri())};
+                let walkCalls = 0;
+                const walked = reg.detectHostPid("agy", {{
+                  env: {{}},
+                  platform: "win32",
+                  existingPid: {dead_pid},
+                  ppid: 9001,
+                  ancestorWalker: () => {{
+                    walkCalls += 1;
+                    return [
+                      {{ pid: 9001, ppid: 9000, name: "cmd.exe" }},
+                      {{ pid: 9000, ppid: 8000, name: "agy.exe.1797261.old" }},
+                      {{ pid: 8000, ppid: 1, name: "zsh.exe" }},
+                    ];
+                  }},
+                }});
+                const reused = reg.detectHostPid("agy", {{
+                  env: {{}},
+                  platform: "win32",
+                  existingPid: {live_pid},
+                  ppid: 9001,
+                  ancestorWalker: () => {{ walkCalls += 1; return []; }},
+                }});
+                const regRes = reg.registerSelfPane({{
+                  rootDir: {json.dumps(str(self.panes_dir))},
+                  env: {{
+                    ANTIGRAVITY_CONVERSATION_ID: "agy-self-3",
+                    ANTIGRAVITY_LS_ADDRESS: "127.0.0.1:45555",
+                    ANTIGRAVITY_CSRF_TOKEN: {json.dumps(AGY_CSRF)},
+                  }},
+                  platform: "linux",
+                  pid: {live_pid},
+                }});
+                console.log(JSON.stringify({{ walked, reused, walkCalls, regRes }}));
+                """,
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertNotIn(AGY_CSRF, out.stdout)
+        data = json.loads(out.stdout)
+        self.assertEqual(9000, data["walked"])
+        self.assertEqual(live_pid, data["reused"])
+        self.assertEqual(1, data["walkCalls"])
+        self.assertTrue(data["regRes"]["ok"])
+        self.assertTrue(data["regRes"]["record"]["alive"])
+        self.assertTrue(data["regRes"]["record"]["native_ready"])
+        self.assertEqual("3", data["regRes"]["record"]["pane_id"])
+        self.assertEqual("planner-agy", data["regRes"]["record"]["session_name"])
+        raw = json.loads((self.panes_dir / "gui-sock-self" / "3.json").read_text(encoding="utf-8"))
+        self.assertEqual(live_pid, raw["pid"])
+        self.assertEqual("127.0.0.1:45555", raw["native"]["ls_address"])
+        self.assertEqual(AGY_CSRF, raw["native"]["csrf_token"])
+        self.assertTrue(raw["workspace_vars"])
+
+        # CLI `register-self` succeeds and never leaks CSRF token.
+        cli_env = {
+            **self.env,
+            "ANTIGRAVITY_CONVERSATION_ID": "agy-cli-self",
+            "ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:45556",
+            "ANTIGRAVITY_CSRF_TOKEN": AGY_CSRF,
+            "WEZTERM_PANE": "4",
+            "WEZTERM_UNIX_SOCKET": sock,
+        }
+        cli = subprocess.run([NODE, str(REGISTRY), "register-self"], env=cli_env, capture_output=True, text=True, timeout=15)
+        self.assertEqual(0, cli.returncode, cli.stderr)
+        self.assertNotIn(AGY_CSRF, cli.stdout + cli.stderr)
+        self.assertEqual("registered", json.loads(cli.stdout)["status"])
+
+    def test_send_pane_rescues_stale_pid_agy_with_live_ls_and_reports_diagnostics(self):
+        dead_pid = get_dead_pid()
+        addr, _ = self.start_agy_http("RUN_STATE_IDLE")
+        # 1) Stale PID + live LS credentials -> rescued via GetConversation probe.
+        self.register("30", "agy", pid=dead_pid, session_id="conv-stale-live", session_name="stale-live", native={
+            "ls_address": addr, "csrf_token": AGY_CSRF, "conversation_id": "conv-stale-live",
+        })
+        chk = self.run_router("--session", "conv-stale-live", "--check")
+        self.assertEqual(0, chk.returncode, chk.stderr)
+        self.assertEqual("idle", json.loads(chk.stdout)["status"])
+        sent = self.run_router("--session", "conv-stale-live", env={**self.env, "MESSAGE": "Rescued reply"})
+        self.assertEqual(0, sent.returncode, sent.stderr)
+        self.assertEqual("submitted", json.loads(sent.stdout)["status"])
+        self.assertNotIn(AGY_CSRF, sent.stdout + sent.stderr)
+
+        # 2) Stale PID without reachable LS -> not_found with stale_registration=True and zero secrets.
+        self.register("31", "agy", pid=dead_pid, session_id="conv-stale-dead", session_name="stale-dead", native={
+            "conversation_id": "conv-stale-dead",
+        })
+        dead_chk = self.run_router("--session", "conv-stale-dead", "--check")
+        self.assertEqual(1, dead_chk.returncode)
+        dead_payload = json.loads(dead_chk.stderr)
+        self.assertEqual("not_found", dead_payload["reason"])
+        self.assertTrue(dead_payload.get("stale_registration"))
+        self.assertNotIn(AGY_CSRF, dead_chk.stderr)
+
+        # 3) Live agy missing LS credentials -> native_unavailable + missing_agy_ls_credentials detail.
+        self.register("32", "agy", session_id="conv-no-creds", session_name="no-creds", native={
+            "conversation_id": "conv-no-creds",
+        })
+        no_creds = self.run_router("--session", "conv-no-creds", env={**self.env, "MESSAGE": "hi"})
+        self.assertEqual(1, no_creds.returncode)
+        no_creds_payload = json.loads(no_creds.stderr)
+        self.assertEqual("native_unavailable", no_creds_payload["reason"])
+        self.assertEqual("missing_agy_ls_credentials", no_creds_payload.get("detail"))
+
+    def test_arm_reply_self_and_codex_rollout_extraction(self):
+        addr, _ = self.start_agy_http("RUN_STATE_IDLE")
+        self.register("40", "agy", session_id="conv-recv-40", session_name="recv-40", native={
+            "ls_address": addr, "csrf_token": AGY_CSRF, "conversation_id": "conv-recv-40",
+        })
+        res = self.run_router(
+            "--session", "conv-recv-40", "--arm-reply-self",
+            env={**self.env, "MESSAGE": "ping", "ANTIGRAVITY_CONVERSATION_ID": "conv-sender-self"},
+        )
+        self.assertEqual(0, res.returncode, res.stderr)
+        self.assertTrue(json.loads(res.stdout).get("callback_armed"))
+        cb = json.loads((self.panes_dir / "_callbacks" / "session__conv-recv-40.json").read_text(encoding="utf-8"))
+        self.assertEqual("conv-sender-self", cb["target"]["session"])
+
+        rollout = self.work / "codex-rollout.jsonl"
+        rollout.write_text(
+            json.dumps({
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "Codex rollout reply"}],
+                },
+            }) + "\n",
+            encoding="utf-8",
+        )
+        ext = subprocess.run(
+            [
+                NODE,
+                "--input-type=module",
+                "-e",
+                f"""
+                import * as reg from {json.dumps(REGISTRY.as_uri())};
+                console.log(JSON.stringify(reg.extractLastAssistantText({{ transcriptPath: {json.dumps(str(rollout))} }})));
+                """,
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertEqual("Codex rollout reply", json.loads(ext.stdout))
+
 
 if __name__ == "__main__":
     unittest.main()

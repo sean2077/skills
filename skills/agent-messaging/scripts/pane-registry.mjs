@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import {
   chmodSync,
@@ -410,10 +411,45 @@ export function resolvePaneTarget(query = {}) {
   });
 
   if (matches.length === 0) {
+    let staleMatches = [];
+    if (!includeDead) {
+      const allCandidates = listRegisteredPanes({
+        env,
+        platform,
+        homeDir,
+        rootDir,
+        includeDead: true,
+        pidChecker,
+        ...(instanceKey ? { instanceKey } : {}),
+      });
+      staleMatches = allCandidates.filter(rec => {
+        if (rec.alive) return false;
+        if (pane !== null && rec.pane_id !== pane) return false;
+        if (name !== null && rec.session_name !== name) return false;
+        if (
+          sessionId !== null &&
+          rec.session_id !== sessionId &&
+          rec.native?.conversation_id !== sessionId
+        ) {
+          return false;
+        }
+        if (!allowSelf && isSelfRecord(rec, env, self, platform)) return false;
+        return true;
+      });
+    }
     return {
       ok: false,
       reason: "not_found",
-      message: "No live registered pane matches the target selector",
+      message: staleMatches.length > 0
+        ? "Matching pane registration exists, but its recorded PID is no longer alive (stale registration)"
+        : "No live registered pane matches the target selector",
+      ...(staleMatches.length > 0
+        ? {
+            stale_registration: true,
+            stale_matches: staleMatches.map(m => sanitizePaneRecord(m, platform)),
+            ...(query.includeStaleRecords ? { stale_records: staleMatches } : {}),
+          }
+        : {}),
       self,
     };
   }
@@ -649,6 +685,25 @@ function parseAssistantEntry(obj, harnessHint) {
     return text ? { text, groupId } : null;
   }
 
+  // Codex rollout JSONL entry (response_item/message or event_msg/task_complete).
+  if (obj.type === "response_item" && obj.payload?.type === "message" && obj.payload?.role === "assistant") {
+    const content = obj.payload.content;
+    if (Array.isArray(content)) {
+      const parts = [];
+      for (const block of content) {
+        if (block && typeof block === "object" && (block.type === "output_text" || block.type === "text") && typeof block.text === "string") {
+          const trimmed = block.text.trim();
+          if (trimmed.length > 0) parts.push(trimmed);
+        }
+      }
+      if (parts.length > 0) return { text: parts.join("\n"), groupId: null };
+    }
+  }
+  if (obj.type === "event_msg" && obj.payload?.type === "task_complete" && typeof obj.payload?.last_agent_message === "string") {
+    const trimmed = obj.payload.last_agent_message.trim();
+    if (trimmed.length > 0) return { text: trimmed, groupId: null };
+  }
+
   return null;
 }
 
@@ -841,6 +896,403 @@ export function extractLastAssistantText({
   return null;
 }
 
+const SELF_REGISTER_FRESH_MS = 5 * 60 * 1000;
+const WIN_ANCESTOR_PY = [
+  "import ctypes, sys",
+  "from ctypes import wintypes",
+  "class PE32(ctypes.Structure):",
+  "    _fields_ = [('dwSize',wintypes.DWORD),('cntUsage',wintypes.DWORD),('th32ProcessID',wintypes.DWORD),('th32DefaultHeapID',ctypes.c_size_t),('th32ModuleID',wintypes.DWORD),('cntThreads',wintypes.DWORD),('th32ParentProcessID',wintypes.DWORD),('pcPriClassBase',wintypes.LONG),('dwFlags',wintypes.DWORD),('szExeFile',wintypes.WCHAR*260)]",
+  "k32 = ctypes.windll.kernel32",
+  "snap = k32.CreateToolhelp32Snapshot(2, 0)",
+  "pe = PE32(); pe.dwSize = ctypes.sizeof(PE32)",
+  "m = {}",
+  "if snap and snap != -1 and k32.Process32FirstW(snap, ctypes.byref(pe)):",
+  "    while True:",
+  "        m[int(pe.th32ProcessID)] = (int(pe.th32ParentProcessID), str(pe.szExeFile))",
+  "        if not k32.Process32NextW(snap, ctypes.byref(pe)): break",
+  "    k32.CloseHandle(snap)",
+  "p = int(sys.argv[1]); seen = set()",
+  "for _ in range(8):",
+  "    if p <= 0 or p in seen or p not in m: break",
+  "    seen.add(p); pp, name = m[p]",
+  "    print(f'{p}\\t{pp}\\t{name}')",
+  "    p = pp",
+].join("\n");
+
+function parsePositivePid(value) {
+  const n = typeof value === "number" ? value : Number.parseInt(String(value ?? "").trim(), 10);
+  return Number.isInteger(n) && n > 0 ? n : null;
+}
+
+export function matchesHarnessProcessName(harness, rawName) {
+  const base = String(rawName || "").trim().split(/[/\\]/).pop()?.toLowerCase() || "";
+  if (!base) return false;
+  if (harness === "claude") {
+    return base === "claude" || base === "claude.exe" || /^claude(?:\.exe)?\.\d+\.old$/.test(base);
+  }
+  if (harness === "agy") {
+    return (
+      base === "agy" ||
+      base === "agy.exe" ||
+      base === "agy-cli" ||
+      base === "antigravity" ||
+      /^agy(?:\.exe)?\.\d+\.old$/.test(base)
+    );
+  }
+  if (harness === "codex") {
+    return base === "codex" || base === "codex.exe";
+  }
+  return false;
+}
+
+function walkAncestorsLinux(startPid) {
+  const chain = [];
+  let pid = parsePositivePid(startPid);
+  const seen = new Set();
+  for (let depth = 0; depth < 8 && pid && pid > 1 && !seen.has(pid); depth += 1) {
+    seen.add(pid);
+    try {
+      const cmdline = readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0")[0] || "";
+      const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+      const end = stat.lastIndexOf(")");
+      if (end < 0) break;
+      const comm = stat.slice(stat.indexOf("(") + 1, end);
+      const fields = stat.slice(end + 1).trim().split(/\s+/);
+      const ppid = parsePositivePid(fields[1]);
+      chain.push({ pid, ppid, name: cmdline || comm });
+      pid = ppid;
+    } catch {
+      break;
+    }
+  }
+  return chain;
+}
+
+function walkAncestorsDarwin(startPid) {
+  const chain = [];
+  let pid = parsePositivePid(startPid);
+  const seen = new Set();
+  for (let depth = 0; depth < 8 && pid && pid > 1 && !seen.has(pid); depth += 1) {
+    seen.add(pid);
+    try {
+      const res = spawnSync("ps", ["-o", "ppid=,comm=", "-p", String(pid)], {
+        encoding: "utf8",
+        timeout: 1500,
+        stdio: ["ignore", "pipe", "ignore"],
+        shell: false,
+      });
+      if (res.status !== 0) break;
+      const line = String(res.stdout || "").trim();
+      const match = /^(\d+)\s+(.+)$/.exec(line);
+      if (!match) break;
+      const ppid = parsePositivePid(match[1]);
+      chain.push({ pid, ppid, name: match[2].trim() });
+      pid = ppid;
+    } catch {
+      break;
+    }
+  }
+  return chain;
+}
+
+function parseWinAncestorLines(stdout) {
+  const chain = [];
+  for (const raw of String(stdout || "").split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line) continue;
+    const parts = line.split("\t");
+    if (parts.length < 3) continue;
+    const pid = parsePositivePid(parts[0]);
+    const ppid = parsePositivePid(parts[1]);
+    const name = parts.slice(2).join("\t").trim();
+    if (pid && name) chain.push({ pid, ppid, name });
+  }
+  return chain;
+}
+
+function walkAncestorsWin32(startPid) {
+  const start = parsePositivePid(startPid);
+  if (!start) return [];
+  try {
+    const pyRes = spawnSync("python", ["-c", WIN_ANCESTOR_PY, String(start)], {
+      encoding: "utf8",
+      timeout: 2500,
+      stdio: ["ignore", "pipe", "ignore"],
+      windowsHide: true,
+      shell: false,
+    });
+    if (pyRes.status === 0 && pyRes.stdout) {
+      const chain = parseWinAncestorLines(pyRes.stdout);
+      if (chain.length > 0) return chain;
+    }
+  } catch {
+    // Fall back to PowerShell CIM query.
+  }
+  try {
+    const psScript = [
+      "$m=@{}",
+      "Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,Name 2>$null|ForEach-Object{$m[[int]$_.ProcessId]=@([int]$_.ParentProcessId,$_.Name)}",
+      `$p=${start};$seen=@{}`,
+      'for($i=0;$i-lt8-and$p-gt0-and-not$seen.ContainsKey($p);$i++){$seen[$p]=$true;$x=$m[$p];if(!$x){break};"$p`t$($x[0])`t$($x[1])";$p=$x[0]}',
+    ].join(";");
+    const psRes = spawnSync(
+      "powershell.exe",
+      ["-NoProfile", "-NonInteractive", "-Command", psScript],
+      {
+        encoding: "utf8",
+        timeout: 4000,
+        stdio: ["ignore", "pipe", "ignore"],
+        windowsHide: true,
+        shell: false,
+      },
+    );
+    if (psRes.status === 0 && psRes.stdout) {
+      return parseWinAncestorLines(psRes.stdout);
+    }
+  } catch {
+    // Best-effort ancestor walk failed.
+  }
+  return [];
+}
+
+export function detectHostPid(harness, opts = {}) {
+  const env = opts.env ?? process.env;
+  const platform = opts.platform ?? process.platform;
+  const pidChecker = opts.pidChecker ?? isPidAlive;
+  const startPid = parsePositivePid(opts.ppid ?? process.ppid);
+
+  if (harness === "claude") {
+    const fromEnv = parsePositivePid(env?.CLAUDE_PID);
+    if (fromEnv) return fromEnv;
+  }
+
+  const existingPid = parsePositivePid(opts.existingPid);
+  if (existingPid && pidChecker(existingPid)) {
+    return existingPid;
+  }
+
+  const chain = typeof opts.ancestorWalker === "function"
+    ? opts.ancestorWalker(startPid, platform)
+    : platform === "linux"
+      ? walkAncestorsLinux(startPid)
+      : platform === "darwin"
+        ? walkAncestorsDarwin(startPid)
+        : platform === "win32"
+          ? walkAncestorsWin32(startPid)
+          : [];
+
+  if (Array.isArray(chain)) {
+    for (const entry of chain) {
+      const candidatePid = parsePositivePid(entry?.pid);
+      if (candidatePid && matchesHarnessProcessName(harness, entry?.name)) {
+        return candidatePid;
+      }
+    }
+  }
+
+  return startPid;
+}
+
+function readRawRecordFile(filePath) {
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, "utf8"));
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+export function registerSelfPane(opts = {}) {
+  const env = opts.env ?? process.env;
+  const platform = opts.platform ?? process.platform;
+  const homeDir = opts.homeDir ?? os.homedir();
+  const rootDir = opts.rootDir ?? registryRoot(env, platform, homeDir);
+  const cwdFallback = opts.cwdFallback ?? process.cwd();
+  const now = typeof opts.now === "number" && Number.isFinite(opts.now) ? opts.now : Date.now();
+  const pidChecker = opts.pidChecker ?? isPidAlive;
+
+  const agyConvId = nonEmptyString(env?.ANTIGRAVITY_CONVERSATION_ID);
+  const ccSessionId = nonEmptyString(env?.CLAUDE_CODE_SESSION_ID);
+
+  let harness = null;
+  let sessionId = null;
+  if (agyConvId) {
+    harness = "agy";
+    sessionId = agyConvId;
+  } else if (ccSessionId) {
+    harness = "claude";
+    sessionId = ccSessionId;
+  } else {
+    return { ok: false, reason: "no_self_harness", message: "No active Antigravity or Claude Code session identity in environment" };
+  }
+
+  const agyLs = nonEmptyString(env?.ANTIGRAVITY_LS_ADDRESS);
+  const agyCsrf = typeof env?.ANTIGRAVITY_CSRF_TOKEN === "string" && env.ANTIGRAVITY_CSRF_TOKEN.length > 0
+    ? env.ANTIGRAVITY_CSRF_TOKEN
+    : null;
+  const ccSock = nonEmptyString(env?.CLAUDE_CODE_MESSAGING_SOCKET);
+  const ccTok = typeof env?.CLAUDE_CODE_MESSAGING_TOKEN === "string" && env.CLAUDE_CODE_MESSAGING_TOKEN.length > 0
+    ? env.CLAUDE_CODE_MESSAGING_TOKEN
+    : null;
+
+  if (opts.requireNativeCreds) {
+    if (harness === "agy" && (!agyLs || !agyCsrf)) {
+      return { ok: false, reason: "missing_native_creds", message: "Missing ANTIGRAVITY_LS_ADDRESS or ANTIGRAVITY_CSRF_TOKEN" };
+    }
+    if (harness === "claude" && (!ccSock || (platform === "win32" && !ccTok))) {
+      return { ok: false, reason: "missing_native_creds", message: "Missing Claude Code native messaging credentials" };
+    }
+  }
+
+  let paneId = nonEmptyString(env?.WEZTERM_PANE);
+  let socket = nonEmptyString(env?.WEZTERM_UNIX_SOCKET);
+  if (paneId && !/^\d+$/.test(paneId)) paneId = null;
+
+  // Recover existing WezTerm pane location (even if its previous PID went stale)
+  // so tool shells that strip WEZTERM_* update the pane record in place instead of creating a _nosock duplicate.
+  if (!paneId || !socket) {
+    const existingAll = listRegisteredPanes({
+      env,
+      platform,
+      homeDir,
+      rootDir,
+      includeDead: true,
+      pidChecker,
+    });
+    const prev = existingAll.find(
+      rec =>
+        rec.harness === harness &&
+        (rec.session_id === sessionId || rec.native?.conversation_id === sessionId) &&
+        rec.wezterm_socket &&
+        rec.pane_id !== null &&
+        /^\d+$/.test(rec.pane_id),
+    );
+    if (prev) {
+      paneId = prev.pane_id;
+      socket = prev.wezterm_socket;
+    }
+  }
+
+  const useWin =
+    (platform === "win32" && !(process.platform !== "win32" && typeof rootDir === "string" && rootDir.startsWith("/"))) ||
+    (process.platform === "win32" && typeof rootDir === "string" && /^[A-Za-z]:[\\/]/.test(rootDir));
+  const pApi = useWin ? path.win32 : path.posix;
+
+  let instanceKey;
+  let filePath;
+  if (paneId && socket) {
+    instanceKey = instanceKeyFromSocket(socket, platform);
+    filePath = pApi.join(rootDir, instanceKey, `${paneId}.json`);
+  } else {
+    const safeSession = sanitizeCallbackSegment(sessionId);
+    if (!safeSession) {
+      return { ok: false, reason: "invalid_session_id", message: "Cannot derive safe registry filename from session ID" };
+    }
+    instanceKey = "_nosock";
+    filePath = pApi.join(rootDir, "_nosock", `${safeSession}.json`);
+  }
+
+  const existing = readRawRecordFile(filePath);
+  const sameSession = Boolean(existing && existing.harness === harness && existing.session_id === sessionId);
+  const prevNative = sameSession && existing.native && typeof existing.native === "object" ? existing.native : {};
+
+  const existingPid = sameSession ? parsePositivePid(existing.pid) : null;
+  const resolvedPid = parsePositivePid(opts.pid) ?? detectHostPid(harness, {
+    env,
+    platform,
+    existingPid,
+    pidChecker,
+    ppid: opts.ppid,
+    ancestorWalker: opts.ancestorWalker,
+  });
+
+  const native = {};
+  if (harness === "agy") {
+    const finalLs = agyLs || nonEmptyString(prevNative.ls_address);
+    const finalCsrf = agyCsrf || (typeof prevNative.csrf_token === "string" && prevNative.csrf_token.length > 0 ? prevNative.csrf_token : null);
+    if (finalLs) native.ls_address = finalLs;
+    if (finalCsrf) native.csrf_token = finalCsrf;
+    native.conversation_id = sessionId;
+  } else {
+    const finalSock = ccSock || nonEmptyString(prevNative.messaging_socket);
+    const finalTok = ccTok || (typeof prevNative.messaging_token === "string" && prevNative.messaging_token.length > 0 ? prevNative.messaging_token : null);
+    if (finalSock) native.messaging_socket = finalSock;
+    if (finalTok) native.messaging_token = finalTok;
+  }
+
+  // Fast-path skip when record is fresh, PID is alive, and native credentials already match.
+  if (
+    !opts.force &&
+    sameSession &&
+    existingPid !== null &&
+    existingPid === resolvedPid &&
+    pidChecker(existingPid) &&
+    (now - timestampValue(existing.updated_at)) < SELF_REGISTER_FRESH_MS &&
+    (harness === "agy"
+      ? nonEmptyString(prevNative.ls_address) === (native.ls_address ?? null) &&
+        (prevNative.csrf_token ?? null) === (native.csrf_token ?? null)
+      : nonEmptyString(prevNative.messaging_socket) === (native.messaging_socket ?? null) &&
+        (prevNative.messaging_token ?? null) === (native.messaging_token ?? null))
+  ) {
+    return {
+      ok: true,
+      skipped: true,
+      path: filePath,
+      record: sanitizePaneRecord(
+        { ...existing, pane_id: paneId ?? null, wezterm_socket: socket ?? null, instance_key: instanceKey, alive: true },
+        platform,
+      ),
+    };
+  }
+
+  const cwd = (sameSession ? nonEmptyString(existing.cwd) : null) || nonEmptyString(cwdFallback) || "";
+  const sessionName = sameSession ? nonEmptyString(existing.session_name) || "" : "";
+  let transcriptPath = sameSession ? nonEmptyString(existing.transcript_path) || "" : "";
+  if (!transcriptPath && harness === "agy") {
+    const safeId = sanitizeCallbackSegment(sessionId);
+    if (safeId) {
+      const agyBase =
+        nonEmptyString(env?.ANTIGRAVITY_CLI_DATA_DIR) ||
+        nonEmptyString(env?.ANTIGRAVITY_APP_DATA_DIR) ||
+        pApi.join(homeDir, ".gemini", "antigravity-cli");
+      transcriptPath = pApi.join(agyBase, "brain", safeId, ".system_generated", "logs", "transcript_full.jsonl");
+    }
+  }
+
+  const record = {
+    version: 1,
+    harness,
+    pane_id: paneId || "",
+    wezterm_socket: socket || "",
+    instance_key: instanceKey,
+    pid: resolvedPid,
+    cwd,
+    session_id: sessionId,
+    session_name: sessionName,
+    transcript_path: transcriptPath,
+    updated_at: now,
+    native,
+    ...(sameSession && existing.workspace_vars === true ? { workspace_vars: true } : {}),
+  };
+
+  try {
+    ensurePrivateDir(rootDir, platform);
+    writePrivateFileAtomic(filePath, JSON.stringify(record) + "\n", platform);
+  } catch (error) {
+    return { ok: false, reason: "write_failed", message: error?.message || "Failed to write pane registry record" };
+  }
+
+  return {
+    ok: true,
+    skipped: false,
+    path: filePath,
+    record: sanitizePaneRecord(
+      { ...record, pane_id: paneId ?? null, wezterm_socket: socket ?? null, alive: Boolean(resolvedPid && pidChecker(resolvedPid)) },
+      platform,
+    ),
+  };
+}
+
 function isMainModule() {
   if (!process.argv[1]) return false;
   try {
@@ -855,7 +1307,8 @@ if (isMainModule()) {
     "Usage: node pane-registry.mjs self",
     "       node pane-registry.mjs list [--socket <sock>]",
     "       node pane-registry.mjs root",
-    "Read-only pane registry inspector. Never outputs native messaging tokens or CSRF secrets.",
+    "       node pane-registry.mjs register-self",
+    "Pane registry inspector and self-registration helper. Never outputs native messaging tokens or CSRF secrets.",
   ].join("\n");
 
   const [cmd, ...rest] = process.argv.slice(2);
@@ -865,6 +1318,15 @@ if (isMainModule()) {
   }
   if (cmd === "root" && rest.length === 0) {
     console.log(registryRoot());
+    process.exit(0);
+  }
+  if (cmd === "register-self" && rest.length === 0) {
+    const res = registerSelfPane({ force: true });
+    if (!res.ok) {
+      console.error(JSON.stringify({ status: "not_registered", reason: res.reason, message: res.message }));
+      process.exit(1);
+    }
+    console.log(JSON.stringify({ status: "registered", path: res.path, record: res.record }));
     process.exit(0);
   }
   if (cmd === "self" && rest.length === 0) {
