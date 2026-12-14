@@ -933,6 +933,36 @@ class CodexSteerTests(unittest.TestCase):
             self.assertNotIn("secret-marker", result.stderr)
             self.assertNotIn("second line", result.stderr)
 
+    def test_direct_queue_skips_live_proxy_and_quiet_emits_single_line(self):
+        receiver_home = self.work / "direct-queue-home"
+        receiver_home.mkdir()
+        env = self.env.copy()
+        env["TARGET_CODEX_HOME"] = str(receiver_home)
+        env.pop("TARGET_CODEX_ENDPOINT", None)
+
+        # 1) --queue skips `app-server proxy` completely and calls only `codex queue`.
+        res = self.run_sender(None, "--queue", env=env)
+        payload = self.assert_status(res, "queued", 0)
+        self.assertEqual("direct_queue", payload["reason"])
+        calls = self.native_calls()
+        self.assertEqual(1, len(calls))
+        self.assertEqual("queue", calls[0]["args"][0])
+        self.native_capture.unlink()
+
+        # 2) --queue -q emits compact 1-line summary (zero JSON bloat, zero message echo).
+        res_q = self.run_sender(None, "--queue", "-q", env=env)
+        self.assertEqual(0, res_q.returncode, res_q.stderr)
+        self.assertEqual("", res_q.stderr)
+        line = res_q.stdout.strip()
+        self.assertEqual(1, len(line.splitlines()))
+        self.assertIn("ok status=queued", line)
+        self.assertIn(f"queue={QUEUE}", line)
+        self.assertNotIn(TEXT, line)
+
+        # 3) --queue cannot combine with --auto or --no-queue.
+        res_conflict = self.run_sender(None, "--queue", "--auto", env=env)
+        self.assert_status(res_conflict, "not_sent", 1)
+
 
 if __name__ == "__main__":
     unittest.main()

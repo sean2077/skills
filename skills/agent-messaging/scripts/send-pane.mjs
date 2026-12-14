@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   realpathSync,
@@ -15,9 +16,11 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   armAgentCallback,
+  disarmSelfCallbacks,
   extractLastAssistantText,
   instanceKeyFromSocket,
   listRegisteredPanes,
+  pruneStaleFiles,
   registerSelfPane,
   resolvePaneTarget,
   sanitizePaneRecord,
@@ -35,7 +38,7 @@ const usage = [
   "         [--file-pointer <path> [--summary <text>]]",
   "         [--auto-file-pointer [--spill-bytes <N>] [--spill-dir <dir>]]",
   "         [--arm-reply-to <pane_id> | --arm-reply-self [--reply-socket <sock>] [--result-file <path>]]",
-  "         [--quiet|-q] [UTF8_FILE|-]",
+  "         [--keep-callback] [--unlink-input] [--quiet|-q] [UTF8_FILE|-]",
   "       node send-pane.mjs (--list | --peers) [--socket <sock>] [--quiet|-q]",
   "Routes in-process via native IPC first (Claude Code inbox / Antigravity agentapi).",
   "Falls back to guarded WezTerm terminal input ONLY when --fallback-terminal is set and native delivery failed before submission (never after unconfirmed).",
@@ -63,6 +66,8 @@ function parseArgs(argv) {
   let armReplySelf = false;
   let replySocket = null;
   let resultFile = null;
+  let keepCallback = false;
+  let unlinkInput = false;
   let quiet = false;
   let help = false;
   const positional = [];
@@ -101,6 +106,10 @@ function parseArgs(argv) {
       fromTranscript = true;
     } else if (arg === "--auto-file-pointer") {
       autoFilePointer = true;
+    } else if (arg === "--keep-callback") {
+      keepCallback = true;
+    } else if (arg === "--unlink-input") {
+      unlinkInput = true;
     } else if (arg === "--quiet" || arg === "-q") {
       quiet = true;
     } else if (arg === "--pane" || arg.startsWith("--pane=")) {
@@ -200,6 +209,8 @@ function parseArgs(argv) {
     armReplySelf,
     replySocket,
     resultFile,
+    keepCallback,
+    unlinkInput,
     quiet,
     positional,
   };
@@ -255,6 +266,7 @@ function writeSpillFileAtomic(dir, content, platform = process.platform) {
       }
     }
     renameSync(tmpPath, targetPath);
+    pruneStaleFiles(dir, { prefix: "msg-", suffix: ".md" });
     return targetPath;
   } catch (error) {
     try {
@@ -317,6 +329,7 @@ function formatQuietOutput(opts, payload) {
   const parts = [`ok route=${payload.route ?? "-"} pane=${payload.pane_id ?? "-"}`];
   if (payload.spilled_to) parts.push(`spilled=${payload.spilled_to}`);
   if (payload.callback_armed) parts.push("callback=armed");
+  if (payload.callbacks_disarmed) parts.push(`disarmed=${payload.callbacks_disarmed}`);
   return parts.join(" ");
 }
 
@@ -397,6 +410,8 @@ async function runCli() {
       opts.autoFilePointer ||
       opts.armReplyTo !== null ||
       opts.armReplySelf ||
+      opts.keepCallback ||
+      opts.unlinkInput ||
       opts.positional.length > 0
     ) {
       return { exitCode: 1, payload: { status: "not_sent", message: usage }, opts };
@@ -441,6 +456,16 @@ async function runCli() {
   }
   if (opts.positional.length > 1) {
     return { exitCode: 1, payload: { status: "not_sent", message: usage }, opts };
+  }
+  if (
+    opts.unlinkInput &&
+    (opts.checkOnly || opts.fromTranscript || opts.filePointer !== null || opts.positional.length !== 1 || opts.positional[0] === "-")
+  ) {
+    return {
+      exitCode: 1,
+      payload: { status: "not_sent", message: "--unlink-input requires a positional regular file path" },
+      opts,
+    };
   }
   const sourceModes = [
     opts.positional.length > 0,
@@ -511,6 +536,7 @@ async function runCli() {
   let armedCallbackPath = null;
   let spilledTo = null;
   let originalBytes = null;
+  let deliveredRecord = null;
 
   const prepareDelivery = ({ record, targetSocket }) => {
     if (opts.checkOnly) return { ok: true };
@@ -643,6 +669,26 @@ async function runCli() {
       if (armedCallbackPath) {
         res.payload.callback_armed = true;
       }
+      if (!opts.checkOnly && !opts.keepCallback) {
+        try {
+          const dis = disarmSelfCallbacks({
+            targetRecord: deliveredRecord,
+            targetPane: opts.pane,
+            targetSession: opts.sessionId,
+            targetName: opts.name,
+            targetSocket: opts.socket,
+            self: resolvedSelf,
+            env: process.env,
+            platform: process.platform,
+            homeDir: os.homedir(),
+          });
+          if (dis.disarmed > 0) {
+            res.payload.callbacks_disarmed = dis.disarmed;
+          }
+        } catch {
+          // Best-effort callback disarm must never fail a delivered send.
+        }
+      }
     }
     return { ...res, opts };
   };
@@ -749,6 +795,7 @@ async function runCli() {
     }
 
     const { record } = resolved;
+    deliveredRecord = record;
     const targetSocket = opts.socket || record.wezterm_socket;
     const canTerminalFallback = Boolean(opts.fallbackTerminal && targetSocket && record.pane_id !== null);
     if (record.native?.messaging_token) secrets.push(record.native.messaging_token);
@@ -1173,6 +1220,15 @@ async function runCli() {
   } finally {
     process.off("SIGINT", onSignal);
     process.off("SIGTERM", onSignal);
+    if (opts.unlinkInput && opts.positional.length === 1 && opts.positional[0] !== "-") {
+      try {
+        if (lstatSync(opts.positional[0]).isFile()) {
+          unlinkSync(opts.positional[0]);
+        }
+      } catch {
+        // Best-effort cleanup of caller-owned temporary input file.
+      }
+    }
   }
 }
 
