@@ -1161,6 +1161,68 @@ class SendPaneRouterTests(unittest.TestCase):
         )
         self.assertEqual("Codex rollout reply", json.loads(ext.stdout))
 
+    def test_explicit_reply_auto_disarms_matching_callback_and_unlink_input(self):
+        addr, _ = self.start_agy_http("RUN_STATE_IDLE")
+        self.register("41", "agy", session_id="conv-parent-41", session_name="parent-41", native={
+            "ls_address": addr, "csrf_token": AGY_CSRF, "conversation_id": "conv-parent-41",
+        })
+        cb_dir = self.panes_dir / "_callbacks"
+        cb_dir.mkdir(parents=True, exist_ok=True)
+        caller_thread = "01a2751e-1111-2222-3333-444455556666"
+        cb_file = cb_dir / f"session__{caller_thread}.json"
+        cb_payload = json.dumps({
+            "version": 1,
+            "target": {"session": "conv-parent-41"},
+            "sender_label": "codex",
+            "armed_at": 4_102_444_800_000,
+        })
+
+        # 1) --keep-callback preserves caller callback for intermediate progress updates.
+        cb_file.write_text(cb_payload, encoding="utf-8")
+        res_keep = self.run_router(
+            "--session", "conv-parent-41", "--keep-callback",
+            env={**self.env, "MESSAGE": "progress 50%", "CODEX_THREAD_ID": caller_thread},
+        )
+        self.assertEqual(0, res_keep.returncode, res_keep.stderr)
+        self.assertTrue(cb_file.exists())
+        self.assertNotIn("callbacks_disarmed", json.loads(res_keep.stdout))
+
+        # 2) Explicit reply without --keep-callback auto-disarms matching callback to prevent Stop double delivery.
+        msg_file = self.work / "temp-reply.txt"
+        msg_file.write_text("final reply body", encoding="utf-8")
+        res_disarm = self.run_router(
+            "--session", "conv-parent-41", "--unlink-input", str(msg_file),
+            env={**self.env, "CODEX_THREAD_ID": caller_thread},
+        )
+        self.assertEqual(0, res_disarm.returncode, res_disarm.stderr)
+        self.assertEqual(1, json.loads(res_disarm.stdout).get("callbacks_disarmed"))
+        self.assertFalse(cb_file.exists())
+        self.assertFalse(msg_file.exists())
+
+        # 3) --unlink-input rejects non-file sources cleanly.
+        res_bad = self.run_router("--session", "conv-parent-41", "--unlink-input", "-", text="nope")
+        self.assertEqual(1, res_bad.returncode)
+
+        # 4) pruneStaleFiles removes only expired regular files and preserves fresh ones.
+        spill_dir = self.work / "ttl-spill"
+        spill_dir.mkdir()
+        old_f = spill_dir / "msg-old.md"
+        new_f = spill_dir / "msg-new.md"
+        old_f.write_text("old", encoding="utf-8")
+        new_f.write_text("new", encoding="utf-8")
+        old_ts = os.path.getmtime(old_f) - 48 * 3600
+        os.utime(old_f, (old_ts, old_ts))
+        out = subprocess.run(
+            [
+                NODE, "--input-type=module", "-e",
+                f"import {{ pruneStaleFiles }} from {json.dumps(REGISTRY.as_uri())}; console.log(pruneStaleFiles({json.dumps(str(spill_dir))}, {{ prefix: 'msg-', suffix: '.md' }}));",
+            ],
+            capture_output=True, text=True, check=True,
+        )
+        self.assertEqual("1", out.stdout.strip())
+        self.assertFalse(old_f.exists())
+        self.assertTrue(new_f.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

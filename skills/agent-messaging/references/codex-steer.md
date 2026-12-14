@@ -4,6 +4,7 @@
 
 Mode selection:
 - `--auto`: default send-now with pre-submission queue fallback.
+- `--queue`: skip the live socket/WebSocket probe and queue directly (avoids a wasted `codex app-server proxy` launch when targeting a Windows private-stdio Desktop with `TARGET_CODEX_HOME`, while keeping `--arm-reply-self`, `--auto-file-pointer`, `--verify-pickup`, and `-q`).
 - `--auto --no-queue`: immediate live delivery only (fail instead of queueing).
 - Omit `--auto`: guarded steer-only against the active turn.
 - Explicit request to defer: use [native queue](codex-queue.md). Report `queued` as queued; a loaded idle CLI or Desktop chat may start it promptly, while a busy chat normally waits for the next turn. Point to [manual Desktop Steer](#desktop-message-stays-queued) if the item is visible there.
@@ -57,12 +58,15 @@ For repeated use, save the Desktop launch command and receiver endpoint. Start t
 When `agy` sends to Codex Desktop on the same machine, run:
 
 ```bash
-node "$SKILL_DIR/scripts/steer-codex.mjs" --auto --arm-reply-self --verify-pickup /path/to/message.txt
+# Shared App Server (or unknown transport): try live first, fall back to queue
+node "$SKILL_DIR/scripts/steer-codex.mjs" --auto --arm-reply-self --auto-file-pointer --verify-pickup -q /path/to/message.txt
+# Windows private-stdio Desktop (no TARGET_CODEX_ENDPOINT): skip live proxy launch
+node "$SKILL_DIR/scripts/steer-codex.mjs" --queue --arm-reply-self --auto-file-pointer --verify-pickup -q /path/to/message.txt
 ```
 
 - **Sender self-registration:** Whenever `steer-codex.mjs` runs inside an `agy` tool shell (`ANTIGRAVITY_CONVERSATION_ID`, `ANTIGRAVITY_LS_ADDRESS`, `ANTIGRAVITY_CSRF_TOKEN`), it automatically refreshes the caller's live host PID and LS credentials in the private pane registry (`pane-registry.mjs register-self`) without leaking tokens into chat or command arguments.
-- **Automatic reply callback (`--arm-reply-self`):** Arms `<registryRoot>/_callbacks/session__<TARGET_THREAD_ID>.json` pointing back to the caller's session ID so a Codex `Stop` hook dispatches the completed reply back to `agy` via `send-pane.mjs --session <AGY_ID>` without polling rollout files. Optionally pass `--result-file <path>` for structured handoffs.
-- **Explicit mid-turn reply command:** Include a token-free reply line in the message body (`node "$SKILL_DIR/scripts/send-pane.mjs" --session <AGY_ID> --file-pointer <reply.md>`) when the Codex thread should report progress before its turn ends. Note that a Codex thread running under a `read-only` or restricted sandbox may be blocked from reading the pane registry or connecting to loopback `ANTIGRAVITY_LS_ADDRESS`.
+- **Automatic reply callback (`--arm-reply-self`):** Arms `<registryRoot>/_callbacks/session__<TARGET_THREAD_ID>.json` pointing back to the caller's session ID so Codex's `Stop` hook dispatches the completed reply back to `agy` via `send-pane.mjs --session <AGY_ID>` without polling rollout files. **When `--arm-reply-self` is set, do NOT ask Codex in the message body to manually invoke `send-pane.mjs` at turn end**—letting Codex finish normally saves a full tool-call turn and prevents double replies. Optionally pass `--result-file <path>` for structured handoffs.
+- **Explicit mid-turn reply & auto-disarm:** If Codex explicitly calls `send-pane.mjs --session <AGY_ID>` during its turn, `send-pane.mjs` automatically disarms any matching caller callback under `_callbacks/` so the subsequent `Stop` hook will not send a duplicate reply (pass `--keep-callback` only for intermediate progress updates where you still want the final `Stop` summary). Note that a Codex thread running under a `read-only` or restricted sandbox may be blocked from reading the pane registry or connecting to loopback `ANTIGRAVITY_LS_ADDRESS`.
 
 ## Check the live route
 
@@ -107,7 +111,8 @@ Optional delivery and coordination flags:
 - `--file-pointer <path> [--summary "<1-line>"]`: send a compact pointer to an existing file instead of inlining its text.
 - `--auto-file-pointer [--spill-bytes <N>] [--spill-dir <dir>]`: spill payloads larger than `--spill-bytes` (default `2048`) atomically (`0600`) to disk and deliver a compact pointer + summary, keeping large briefs out of `codex queue --message=` arguments and Windows' 32,767-char command-line cap.
 - `--arm-reply-self` / `--arm-reply-to <pane_id> [--reply-socket <sock>] [--result-file <path>]`: arm a one-shot callback under `<registryRoot>/_callbacks/session__<TARGET_THREAD_ID>.json` for Codex's `Stop` hook (cleaned up automatically if pre-send validation fails).
-- `--verify-pickup[=SECS]`: after `--auto` falls back to `queued`, poll local `queue_1.sqlite` (read-only) for up to `SECS` (default `12`, max `60`) to report whether Desktop consumed the item (`pickup: "consumed"`) or left it queued (`still_queued_busy`, `still_queued_interrupted`, `still_queued_unloaded_or_idle`, or `unverified`).
+- `--verify-pickup[=SECS]`: after `--auto` queue fallback or `--queue`, poll local `queue_1.sqlite` (read-only, reusing one prepared statement) for up to `SECS` (default `12`, max `60`) to report whether Desktop consumed the item (`pickup: "consumed"`) or left it queued (`still_queued_busy`, `still_queued_interrupted`, `still_queued_unloaded_or_idle`, or `unverified`).
+- `--quiet` / `-q`: emit one compact status line on success (e.g. `ok status=queued thread=... queue=... pickup=consumed cb=armed`) instead of JSON to save caller context tokens.
 
 When the thread is loaded, the sender makes one [`turn/start`](codex.md#start) request. The App Server chooses whether to start or steer when handling the request. Its acknowledgement identifies the receiving turn. Use `--auto --no-queue` when the caller requires live delivery.
 

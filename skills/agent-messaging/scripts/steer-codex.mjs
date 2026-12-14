@@ -5,6 +5,7 @@ import {
   closeSync,
   existsSync,
   fstatSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readdirSync,
@@ -27,14 +28,17 @@ const DEFAULT_VERIFY_PICKUP_SECS = 12;
 const usage = [
   "Usage: node steer-codex.mjs [OPTIONS] [UTF8_FILE|-]",
   "       node steer-codex.mjs --auto [--no-queue] [--verify-pickup[=SECS]] [OPTIONS] [UTF8_FILE|-]",
-  "       node steer-codex.mjs --check",
+  "       node steer-codex.mjs --queue [--verify-pickup[=SECS]] [OPTIONS] [UTF8_FILE|-]",
+  "       node steer-codex.mjs --check [--quiet|-q]",
   "No argument: read MESSAGE. --check: query the receiver's live turn without sending.",
   "--auto: send now when possible or queue once if the live route is unavailable.",
+  "--queue: skip the live control-socket/WS probe and queue directly (fastest path for private-stdio Desktop).",
   "--no-queue: require live delivery without adding a queued message.",
-  "--verify-pickup[=SECS]: after queue fallback, poll local Codex state up to SECS (default 12, max 60) to verify consumption.",
+  "--verify-pickup[=SECS]: after queue delivery, poll local Codex state up to SECS (default 12, max 60) to verify consumption.",
   "--file-pointer <path> [--summary <text>]: send a compact file pointer instead of inlining.",
   "--auto-file-pointer [--spill-bytes <N>] [--spill-dir <dir>]: spill large messages (>2048 B) to a private file and send a pointer.",
   "--arm-reply-self | --arm-reply-to <pane_id> [--reply-socket <sock>] [--result-file <path>]: arm a one-shot Stop-hook callback for TARGET_THREAD_ID.",
+  "--quiet | -q: emit a compact single-line summary on success to minimize caller context tokens.",
   "Target: TARGET_THREAD_ID and TARGET_CODEX_ENDPOINT or TARGET_CODEX_HOME.",
   "For local queue fallback, set the receiver's absolute TARGET_CODEX_HOME.",
   "Add TARGET_CODEX_SQLITE_HOME when the receiver uses a CODEX_SQLITE_HOME override.",
@@ -46,7 +50,9 @@ function parseArgs(argv) {
   let help = false;
   let checkOnly = false;
   let automatic = false;
+  let directQueue = false;
   let liveOnly = false;
+  let quiet = false;
   let verifyPickupSecs = null;
   let filePointer = null;
   let summary = null;
@@ -81,8 +87,12 @@ function parseArgs(argv) {
       checkOnly = true;
     } else if (arg === "--auto") {
       automatic = true;
+    } else if (arg === "--queue") {
+      directQueue = true;
     } else if (arg === "--no-queue") {
       liveOnly = true;
+    } else if (arg === "--quiet" || arg === "-q") {
+      quiet = true;
     } else if (arg === "--verify-pickup") {
       const next = argv[i + 1];
       if (next !== undefined && /^\d+(?:\.\d+)?$/.test(next)) {
@@ -156,7 +166,9 @@ function parseArgs(argv) {
     help,
     checkOnly,
     automatic,
+    directQueue,
     liveOnly,
+    quiet,
     verifyPickupSecs,
     filePointer,
     summary,
@@ -481,6 +493,22 @@ function buildCompactSummary(text) {
   return joined;
 }
 
+function pruneSpillDir(dir, maxAgeMs = 24 * 60 * 60 * 1000, maxScan = 64) {
+  let names;
+  try { names = readdirSync(dir); } catch { return; }
+  const cutoff = Date.now() - maxAgeMs;
+  const limit = Math.min(names.length, maxScan);
+  for (let i = 0; i < limit; i += 1) {
+    const name = names[i];
+    if (!name.startsWith("msg-") || !name.endsWith(".md")) continue;
+    const full = join(dir, name);
+    try {
+      const st = lstatSync(full);
+      if (st.isFile() && st.mtimeMs < cutoff) unlinkSync(full);
+    } catch {}
+  }
+}
+
 function writeSpillFileAtomic(dir, content) {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const filename = `msg-${Date.now()}-${randomBytes(4).toString("hex")}.md`;
@@ -492,6 +520,7 @@ function writeSpillFileAtomic(dir, content) {
       try { chmodSync(tmpPath, 0o600); } catch {}
     }
     renameSync(tmpPath, targetPath);
+    pruneSpillDir(dir);
     return targetPath;
   } catch (error) {
     try { unlinkSync(tmpPath); } catch {}
@@ -519,8 +548,10 @@ function queueFallback(reason, threadId, text, endpoint, home, authToken) {
   }
 
   // Queue through the reachable receiver even if it has not loaded the chat.
-  // If the connection failed, only fall back to a caller-confirmed local home.
-  const remote = reason === "thread_not_loaded";
+  // If the connection failed or --queue targets a local home, queue locally.
+  const remote =
+    reason === "thread_not_loaded" ||
+    (reason === "direct_queue" && !home && Boolean(endpoint) && !endpoint.startsWith("unix://"));
   const args = ["queue", "--thread", threadId, `--message=${text}`];
   const env = { ...process.env };
   if (remote) {
@@ -700,23 +731,34 @@ async function verifyQueuePickup({ queueId, threadId, home, waitSecs }) {
     };
   }
 
+  let db = null;
+  let stmt = null;
+  const closeQueueDb = () => {
+    stmt = null;
+    try { db?.close(); } catch {}
+    db = null;
+  };
   const isQueued = () => {
-    let db;
-    try {
-      db = new DatabaseSync(queueDbPath, { readOnly: true });
-      const row = db.prepare("SELECT 1 AS present FROM queued_items WHERE id = ?").get(queueId);
-      return Boolean(row?.present);
-    } catch {
-      return null;
-    } finally {
-      try { db?.close(); } catch {}
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        if (!db) {
+          db = new DatabaseSync(queueDbPath, { readOnly: true });
+          stmt = db.prepare("SELECT 1 AS present FROM queued_items WHERE id = ?");
+        }
+        const row = stmt.get(queueId);
+        return Boolean(row?.present);
+      } catch {
+        closeQueueDb();
+      }
     }
+    return null;
   };
 
   const startedAt = Date.now();
   const endAt = startedAt + Math.round(waitSecs * 1000);
   let aborted = false;
   let wakeup;
+  let pollStep = 0;
   cancelPickup = () => {
     aborted = true;
     wakeup?.();
@@ -745,8 +787,10 @@ async function verifyQueuePickup({ queueId, threadId, home, waitSecs }) {
       }
       const remaining = endAt - Date.now();
       if (remaining <= 0) break;
+      const delay = pollStep === 0 ? 500 : 1000;
+      pollStep += 1;
       await new Promise(resolveWait => {
-        const t = setTimeout(resolveWait, Math.min(500, remaining));
+        const t = setTimeout(resolveWait, Math.min(delay, remaining));
         wakeup = () => {
           clearTimeout(t);
           resolveWait();
@@ -756,6 +800,7 @@ async function verifyQueuePickup({ queueId, threadId, home, waitSecs }) {
     }
   } finally {
     cancelPickup = undefined;
+    closeQueueDb();
   }
 
   const rolloutPath = resolveRolloutPath(DatabaseSync, sqliteBase, home, threadId);
@@ -800,6 +845,7 @@ async function run() {
   }
   if (opts.checkOnly && (
     opts.automatic ||
+    opts.directQueue ||
     opts.liveOnly ||
     opts.verifyPickupSecs !== null ||
     opts.positional.length > 0 ||
@@ -810,11 +856,14 @@ async function run() {
   )) {
     throw new Error("Invalid arguments. Run with --help for usage.");
   }
+  if (opts.directQueue && (opts.automatic || opts.liveOnly)) {
+    throw new Error("--queue cannot be combined with --auto or --no-queue");
+  }
   if (opts.liveOnly && !opts.automatic) {
     throw new Error("--no-queue requires --auto");
   }
-  if (opts.verifyPickupSecs !== null && (!opts.automatic || opts.liveOnly)) {
-    throw new Error("--verify-pickup requires --auto without --no-queue");
+  if (opts.verifyPickupSecs !== null && ((!opts.automatic && !opts.directQueue) || opts.liveOnly)) {
+    throw new Error("--verify-pickup requires --auto or --queue without --no-queue");
   }
   if (opts.armReplySelf && opts.armReplyTo !== null) {
     throw new Error("Specify at most one of --arm-reply-self or --arm-reply-to");
@@ -962,6 +1011,20 @@ async function run() {
   };
 
   try {
+    if (opts.directQueue) {
+      const queued = await queueFallback("direct_queue", threadId, text, endpoint, home, authToken);
+      if (opts.verifyPickupSecs !== null) {
+        const pickupInfo = await verifyQueuePickup({
+          queueId: queued.queueId,
+          threadId,
+          home,
+          waitSecs: opts.verifyPickupSecs,
+        });
+        Object.assign(queued, pickupInfo);
+      }
+      return attachMetadata(queued);
+    }
+
     try {
       await connectToLoadedThread(threadId, endpoint, localPath, authToken);
       if (opts.automatic) {
@@ -1010,8 +1073,23 @@ async function run() {
   }
 }
 
+function formatQuietLine(result) {
+  const parts = [`ok status=${result.status}`];
+  if (result.threadId) parts.push(`thread=${result.threadId}`);
+  if (result.turnId) parts.push(`turn=${result.turnId}`);
+  if (result.queueId) parts.push(`queue=${result.queueId}`);
+  if (result.pickup) parts.push(`pickup=${result.pickup}`);
+  if (result.callback_armed) parts.push("cb=armed");
+  if (result.spilled_to) parts.push(`spill=${result.spilled_to}`);
+  if (result.pickup && result.pickup !== "consumed" && result.pickup_hint) {
+    parts.push(`hint=${JSON.stringify(result.pickup_hint)}`);
+  }
+  return parts.join(" ");
+}
+
 process.on("SIGINT", () => (cancelPickup || cancelQueue || abort)("Interrupted"));
 process.on("SIGTERM", () => (cancelPickup || cancelQueue || abort)("Terminated"));
+const parsedCliFlags = parseArgs(rawArgs);
 let exitCode = 0, output, stream = process.stdout;
 try { output = await run(); }
 catch (error) {
@@ -1028,7 +1106,10 @@ catch (error) {
   closeLiveConnection();
 }
 if (output !== null) {
-  await new Promise(resolve => stream.write(JSON.stringify(output) + "\n", resolve));
+  const rendered = exitCode === 0 && parsedCliFlags.quiet
+    ? formatQuietLine(output) + "\n"
+    : JSON.stringify(output) + "\n";
+  await new Promise(resolve => stream.write(rendered, resolve));
 }
 // A peer need not acknowledge the WebSocket close; do not leave a CLI waiting.
 process.exit(exitCode);

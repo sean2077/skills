@@ -3,7 +3,9 @@ import crypto from "node:crypto";
 import {
   chmodSync,
   closeSync,
+  existsSync,
   fstatSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readdirSync,
@@ -638,6 +640,147 @@ export function armAgentCallback({
 
   writePrivateFileAtomic(filePath, JSON.stringify(payload) + "\n", platform);
   return { path: filePath, filename, keyType, payload };
+}
+
+export function pruneStaleFiles(
+  dirPath,
+  { prefix = "", suffix = "", maxAgeMs = 24 * 60 * 60 * 1000, now = Date.now(), maxScan = 64 } = {},
+) {
+  let removed = 0;
+  let names;
+  try {
+    names = readdirSync(dirPath);
+  } catch {
+    return 0;
+  }
+  const cutoff = now - maxAgeMs;
+  const limit = Math.min(names.length, maxScan);
+  for (let i = 0; i < limit; i += 1) {
+    const name = names[i];
+    if (prefix && !name.startsWith(prefix)) continue;
+    if (suffix && !name.endsWith(suffix)) continue;
+    const full = path.join(dirPath, name);
+    try {
+      const st = lstatSync(full);
+      if (!st.isFile() || st.mtimeMs >= cutoff) continue;
+      unlinkSync(full);
+      removed += 1;
+    } catch {
+      // Best-effort lazy cleanup; ignore races or permission errors.
+    }
+  }
+  return removed;
+}
+
+function callbackTargetMatches(cbTarget, { targetRecord, targetPane, targetSession, targetName, targetSocket, platform }) {
+  if (!cbTarget || typeof cbTarget !== "object") return false;
+  const cbSession = nonEmptyString(cbTarget.session);
+  const cbPane = cbTarget.pane !== null && cbTarget.pane !== undefined ? nonEmptyString(String(cbTarget.pane)) : null;
+  const cbName = nonEmptyString(cbTarget.name);
+  const cbSocket = nonEmptyString(cbTarget.socket);
+
+  if (cbSession) {
+    const deliveredSessions = [
+      nonEmptyString(targetRecord?.session_id),
+      nonEmptyString(targetRecord?.native?.conversation_id),
+      nonEmptyString(targetSession),
+    ].filter(Boolean);
+    if (deliveredSessions.some(s => s === cbSession || s.toLowerCase() === cbSession.toLowerCase())) {
+      return true;
+    }
+  }
+
+  if (cbPane) {
+    const deliveredPane = nonEmptyString(targetRecord?.pane_id) || nonEmptyString(targetPane);
+    if (deliveredPane && deliveredPane === cbPane) {
+      const deliveredSocket = nonEmptyString(targetRecord?.wezterm_socket) || nonEmptyString(targetSocket);
+      if (
+        !cbSocket ||
+        !deliveredSocket ||
+        instanceKeyFromSocket(cbSocket, platform) === instanceKeyFromSocket(deliveredSocket, platform)
+      ) {
+        return true;
+      }
+    }
+  }
+
+  if (cbName) {
+    const deliveredName = nonEmptyString(targetRecord?.session_name) || nonEmptyString(targetName);
+    if (deliveredName && deliveredName === cbName) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// Disarm caller-owned one-shot callbacks pointing to the same target after an explicit
+// reply succeeds, preventing a subsequent Stop hook from sending a duplicate reply.
+export function disarmSelfCallbacks({
+  targetRecord = null,
+  targetPane = null,
+  targetSession = null,
+  targetName = null,
+  targetSocket = null,
+  self = null,
+  env = process.env,
+  platform = process.platform,
+  homeDir = os.homedir(),
+  rootDir = undefined,
+} = {}) {
+  const dir = callbackDir({ env, platform, homeDir, rootDir });
+  if (!existsSync(dir)) return { disarmed: 0, paths: [] };
+
+  const filenames = new Set();
+  const selfSessions = [
+    nonEmptyString(env?.CODEX_THREAD_ID),
+    nonEmptyString(env?.CLAUDE_CODE_SESSION_ID),
+    nonEmptyString(env?.ANTIGRAVITY_CONVERSATION_ID),
+    nonEmptyString(self?.session_id),
+  ].filter(Boolean);
+  for (const sid of selfSessions) {
+    const safe = sanitizeCallbackSegment(sid);
+    if (safe) filenames.add(`session__${safe}.json`);
+  }
+
+  const selfPane = nonEmptyString(env?.WEZTERM_PANE) || nonEmptyString(self?.pane_id);
+  const selfSocket = nonEmptyString(env?.WEZTERM_UNIX_SOCKET) || nonEmptyString(self?.wezterm_socket);
+  if (selfPane && /^\d+$/.test(selfPane) && selfSocket) {
+    const safeKey = sanitizeCallbackSegment(instanceKeyFromSocket(selfSocket, platform));
+    if (safeKey && safeKey !== "_nosock") {
+      filenames.add(`pane__${safeKey}__${selfPane}.json`);
+    }
+  }
+
+  const paths = [];
+  for (const filename of filenames) {
+    const filePath = path.join(dir, filename);
+    if (!existsSync(filePath)) continue;
+    let parsed;
+    try {
+      parsed = JSON.parse(readFileSync(filePath, "utf8"));
+    } catch {
+      continue;
+    }
+    if (
+      callbackTargetMatches(parsed?.target, {
+        targetRecord,
+        targetPane,
+        targetSession,
+        targetName,
+        targetSocket,
+        platform,
+      })
+    ) {
+      try {
+        unlinkSync(filePath);
+        paths.push(filePath);
+      } catch {
+        // Ignore concurrent claim race.
+      }
+    }
+  }
+  return { disarmed: paths.length, paths };
 }
 
 function extractTextFromContent(content) {
