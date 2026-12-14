@@ -16,7 +16,7 @@ Obtain these values from the intended receiver's tool environment and export the
 
 Confirm the conversation belongs to that live server. A saved conversation ID alone is insufficient. Do not assume every host or hook exports these values; if unavailable, obtain them from the receiver or report the missing route. The sender never selects a process from a log/cache or falls back to its own inherited endpoint. It refuses a target equal to its own inherited `ANTIGRAVITY_CONVERSATION_ID`.
 
-Keep the token in an authorized environment/secret channel, out of chat and command arguments. The `TARGET_AGY_*` variables belong to this sender, not Antigravity configuration. Run beside the receiver's local server, including through [SSH](ssh.md) for another device; host/container and Windows/WSL loopback addresses are not interchangeable.
+Keep the token in an authorized environment/secret channel, out of chat and command arguments. The `TARGET_AGY_*` variables belong to this sender, not Antigravity configuration. On the same machine, lifecycle hooks (`SessionStart`/`PreInvocation`) may not receive `ANTIGRAVITY_LS_ADDRESS` or `ANTIGRAVITY_CSRF_TOKEN`; run `node "$SKILL_DIR/scripts/pane-registry.mjs" register-self` (or send via `steer-codex.mjs` / `send-pane.mjs` from an `agy` tool shell, which calls it automatically) to merge the live host PID and LS credentials into the private pane registry so independent peers like Codex Desktop can reply via `send-pane.mjs --session <CONVERSATION_ID>`. Run beside the receiver's local server, including through [SSH](ssh.md) for another device; host/container and Windows/WSL loopback addresses are not interchangeable.
 
 ## Check run state
 

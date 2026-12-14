@@ -1,7 +1,9 @@
 import { spawn } from "node:child_process";
-import { readFileSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import http from "node:http";
 import https from "node:https";
+import os from "node:os";
+import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const usage = [
@@ -167,6 +169,22 @@ export function probeAgyConversation({
   });
 }
 
+function resolveAgyBinary(binary, env, platform) {
+  if (binary) return binary;
+  if (env?.AGY_BIN) return env.AGY_BIN;
+  if (platform === "win32") {
+    for (const dir of String(env?.PATH || "").split(path.delimiter).filter(Boolean)) {
+      const cand = path.join(dir, "agy.exe");
+      if (existsSync(cand)) return cand;
+    }
+    const localAppData = env?.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local");
+    const defaultWin = path.join(localAppData, "agy", "bin", "agy.exe");
+    if (existsSync(defaultWin)) return defaultWin;
+    return "agy.exe";
+  }
+  return "agy";
+}
+
 export async function sendAgyMessage({
   lsAddress,
   csrfToken,
@@ -207,7 +225,7 @@ export async function sendAgyMessage({
     };
   }
 
-  const agyBin = binary || env?.AGY_BIN || (platform === "win32" ? "agy.exe" : "agy");
+  const agyBin = resolveAgyBinary(binary, env, platform);
   if (/\.(cmd|bat)$/i.test(agyBin)) {
     return {
       ok: false,

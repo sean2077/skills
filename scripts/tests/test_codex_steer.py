@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import socket
+import sqlite3
 import struct
 import subprocess
 import sys
@@ -67,7 +68,7 @@ if (args[0] === "app-server" && args[1] === "proxy") {
   process.exitCode = 3;
 } else if (args[0] === "queue") {
   if (process.env.FIXTURE_QUEUE_FAILURE) {
-    process.stderr.write("private queue diagnostic: " + args.find(arg => arg.startsWith("--message=")));
+    process.stderr.write((process.env.FIXTURE_QUEUE_STDERR || "private queue diagnostic: ") + args.find(arg => arg.startsWith("--message=")));
     process.exitCode = 7;
   } else {
     process.stdout.write(process.env.FIXTURE_QUEUE_ACK);
@@ -81,10 +82,13 @@ if (args[0] === "app-server" && args[1] === "proxy") {
 class WebSocketFixture:
     """Small RFC 6455 server with literal App Server response fixtures."""
 
-    def __init__(self, mode="accept"):
+    def __init__(self, mode="accept", expected_auth=None):
         self.mode = mode
+        self.expected_auth = expected_auth
+        self.auth_header = None
         self.messages = []
         self.connections = 0
+        self.upgraded = False
         self.error = None
         self.finished = threading.Event()
         self.stop = threading.Event()
@@ -187,6 +191,10 @@ class WebSocketFixture:
                         break
                     name, value = line.decode("ascii").split(":", 1)
                     headers[name.lower()] = value.strip()
+                self.auth_header = headers.get("authorization")
+                if self.expected_auth is not None and self.auth_header != self.expected_auth:
+                    self.connection.sendall(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
+                    return
                 accept = base64.b64encode(hashlib.sha1(
                     (headers["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
                     .encode("ascii")
@@ -195,6 +203,7 @@ class WebSocketFixture:
                     b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
                     b"Connection: Upgrade\r\nSec-WebSocket-Accept: " + accept + b"\r\n\r\n"
                 )
+                self.upgraded = True
                 while not self.stop.is_set():
                     message = self.receive(stream)
                     if message is None:
@@ -331,16 +340,17 @@ class CodexSteerTests(unittest.TestCase):
             self.assertTrue(fixture.finished.wait(3), "Sender left its WebSocket open")
             if fixture.error is not None:
                 raise fixture.error
-            fixture.listener.setblocking(False)
-            try:
-                unexpected, _ = fixture.listener.accept()
-            except BlockingIOError:
-                pass
-            else:
-                unexpected.close()
-                self.fail("Sender retried on a second connection")
-            finally:
-                fixture.listener.settimeout(0.2)
+            if fixture.upgraded:
+                fixture.listener.setblocking(False)
+                try:
+                    unexpected, _ = fixture.listener.accept()
+                except BlockingIOError:
+                    pass
+                else:
+                    unexpected.close()
+                    self.fail("Sender retried on a second connection")
+                finally:
+                    fixture.listener.settimeout(0.2)
         return result
 
     def assert_status(self, result, status, code):
@@ -761,6 +771,167 @@ class CodexSteerTests(unittest.TestCase):
         self.assertEqual(0, result.returncode, result.stderr)
         self.assertEqual("", result.stderr)
         self.assertIn("Usage:", result.stdout)
+
+    def test_ws_bearer_auth_env_and_file_without_echoing_secret(self):
+        secret = "cap-tok-never-echo-xyz"
+        token_file = self.work / "ws-token.txt"
+        token_file.write_text(f"  {secret}\n", encoding="utf-8")
+
+        # 1) Missing auth against protected WS fails closed without leaking.
+        with WebSocketFixture("accept", expected_auth=f"Bearer {secret}") as fixture:
+            res = self.run_sender(fixture, "--auto", "--no-queue")
+            self.assert_status(res, "not_sent", 1)
+            self.assertIsNone(fixture.auth_header)
+            self.assertEqual([], fixture.messages)
+
+        # 2) Direct env token authenticates and never echoes secret.
+        with WebSocketFixture("accept", expected_auth=f"Bearer {secret}") as fixture:
+            env = self.env.copy()
+            env["TARGET_CODEX_AUTH_TOKEN"] = secret
+            res = self.run_sender(fixture, "--auto", "--no-queue", env=env)
+            self.assert_status(res, "accepted", 0)
+            self.assertEqual(f"Bearer {secret}", fixture.auth_header)
+            self.assertNotIn(secret, res.stdout + res.stderr)
+
+        # 3) Token file authenticates and never echoes secret.
+        with WebSocketFixture("accept", expected_auth=f"Bearer {secret}") as fixture:
+            env = self.env.copy()
+            env["TARGET_CODEX_AUTH_TOKEN_FILE"] = str(token_file)
+            res = self.run_sender(fixture, "--auto", "--no-queue", env=env)
+            self.assert_status(res, "accepted", 0)
+            self.assertEqual(f"Bearer {secret}", fixture.auth_header)
+            self.assertNotIn(secret, res.stdout + res.stderr)
+
+        # 4) Both env and file set -> rejected before connecting.
+        with WebSocketFixture("accept", expected_auth=f"Bearer {secret}") as fixture:
+            env = self.env.copy()
+            env["TARGET_CODEX_AUTH_TOKEN"] = secret
+            env["TARGET_CODEX_AUTH_TOKEN_FILE"] = str(token_file)
+            res = self.run_sender(fixture, "--auto", "--no-queue", env=env)
+            self.assert_status(res, "not_sent", 1)
+            self.assertEqual(0, fixture.connections)
+
+    def test_auto_file_pointer_and_explicit_file_pointer(self):
+        brief = self.work / "design-brief.md"
+        brief.write_text("# Brief\nContent body\n", encoding="utf-8")
+        with WebSocketFixture("accept") as fixture:
+            env = self.env.copy()
+            env.pop("MESSAGE", None)
+            res = self.run_sender(fixture, "--auto", "--file-pointer", str(brief), "--summary", "Design summary", env=env)
+            self.assert_status(res, "accepted", 0)
+            sent_text = fixture.messages[-1]["params"]["input"][0]["text"]
+            self.assertIn(str(brief.resolve()), sent_text)
+            self.assertIn("Summary: Design summary", sent_text)
+
+        spill_dir = self.work / "spill"
+        big = "Line of detailed prompt text.\n" * 40
+        with WebSocketFixture("accept") as fixture:
+            env = self.env.copy()
+            env["MESSAGE"] = big
+            res = self.run_sender(
+                fixture, "--auto", "--auto-file-pointer", "--spill-bytes", "64", "--spill-dir", str(spill_dir), env=env,
+            )
+            payload = self.assert_status(res, "accepted", 0)
+            spilled = Path(payload["spilled_to"])
+            self.assertTrue(spilled.is_file())
+            self.assertEqual(big, spilled.read_text(encoding="utf-8"))
+            sent_text = fixture.messages[-1]["params"]["input"][0]["text"]
+            self.assertIn(str(spilled), sent_text)
+
+    def test_arm_reply_self_and_agy_self_registration_on_send(self):
+        panes_dir = self.work / "panes"
+        panes_dir.mkdir()
+        csrf = "agy-csrf-never-echo-999"
+        result_file = self.work / "reply.md"
+        env = self.env.copy()
+        env.update({
+            "AGENT_PANES_DIR": str(panes_dir),
+            "ANTIGRAVITY_CONVERSATION_ID": "agy-caller-conv",
+            "ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:49999",
+            "ANTIGRAVITY_CSRF_TOKEN": csrf,
+        })
+        env.pop("AGENT_PANES_DISABLE_SELF_REGISTER", None)
+        with WebSocketFixture("accept") as fixture:
+            res = self.run_sender(
+                fixture, "--auto", "--arm-reply-self", "--result-file", str(result_file), env=env,
+            )
+            payload = self.assert_status(res, "accepted", 0)
+            self.assertTrue(payload.get("callback_armed"))
+            self.assertNotIn(csrf, res.stdout + res.stderr)
+        cb_path = panes_dir / "_callbacks" / f"session__{THREAD}.json"
+        self.assertTrue(cb_path.is_file())
+        cb = json.loads(cb_path.read_text(encoding="utf-8"))
+        self.assertEqual("agy-caller-conv", cb["target"]["session"])
+        self.assertEqual(str(result_file.resolve()), cb["result_file"])
+        # Self-registration wrote the caller's live LS credentials privately.
+        reg_files = list(panes_dir.glob("*/*.json"))
+        reg_files = [f for f in reg_files if f.parent.name != "_callbacks"]
+        self.assertEqual(1, len(reg_files))
+        reg_data = json.loads(reg_files[0].read_text(encoding="utf-8"))
+        self.assertEqual("127.0.0.1:49999", reg_data["native"]["ls_address"])
+        self.assertEqual(csrf, reg_data["native"]["csrf_token"])
+
+        # Pre-send failure cleans up the unused callback file.
+        cb_path.unlink()
+        with WebSocketFixture("unloaded") as fixture:
+            res_fail = self.run_sender(fixture, "--auto", "--no-queue", "--arm-reply-self", env=env)
+            self.assert_status(res_fail, "not_sent", 1)
+        self.assertFalse(cb_path.exists())
+
+    def test_verify_pickup_reports_consumed_busy_interrupted_and_unloaded(self):
+        receiver_home = self.work / "codex-home"
+        receiver_home.mkdir()
+        queue_db = receiver_home / "queue_1.sqlite"
+        state_db = receiver_home / "state_5.sqlite"
+        rollout = receiver_home / "rollout.jsonl"
+
+        con_q = sqlite3.connect(queue_db)
+        con_q.execute("CREATE TABLE queued_items (id TEXT PRIMARY KEY, thread_id TEXT)")
+        con_q.commit()
+        con_q.close()
+
+        con_s = sqlite3.connect(state_db)
+        con_s.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT)")
+        con_s.execute("INSERT INTO threads (id, rollout_path) VALUES (?, ?)", (THREAD, str(rollout)))
+        con_s.commit()
+        con_s.close()
+
+        # 1) Absent from queued_items -> consumed immediately.
+        env = self.env.copy()
+        env["TARGET_CODEX_HOME"] = str(receiver_home)
+        res = self.run_sender(None, "--auto", "--verify-pickup=2", env=env)
+        payload = self.assert_status(res, "queued", 0)
+        self.assertEqual("consumed", payload.get("pickup"))
+
+        # 2) Present in queued_items with different rollout tail events -> distinct pickup states.
+        con_q = sqlite3.connect(queue_db)
+        con_q.execute("INSERT INTO queued_items (id, thread_id) VALUES (?, ?)", (QUEUE, THREAD))
+        con_q.commit()
+        con_q.close()
+        for event_type, expected_pickup in (
+            ("task_started", "still_queued_busy"),
+            ("turn_aborted", "still_queued_interrupted"),
+            ("task_complete", "still_queued_unloaded_or_idle"),
+        ):
+            with self.subTest(event_type=event_type):
+                rollout.write_text(
+                    json.dumps({"type": "event_msg", "payload": {"type": event_type}}) + "\n",
+                    encoding="utf-8",
+                )
+                res_q = self.run_sender(None, "--auto", "--verify-pickup=1", env=env)
+                p_q = self.assert_status(res_q, "queued", 0)
+                self.assertEqual(expected_pickup, p_q.get("pickup"))
+                self.assertIn("pickup_hint", p_q)
+
+    def test_queue_failure_classifies_archived_without_leaking_stderr(self):
+        with WebSocketFixture("unloaded") as fixture:
+            self.env["FIXTURE_QUEUE_FAILURE"] = "1"
+            self.env["FIXTURE_QUEUE_STDERR"] = "Error: thread is archived secret-marker: "
+            result = self.run_sender(fixture, "--auto")
+            payload = self.assert_status(result, "unconfirmed", 2)
+            self.assertIn("archived", payload["error"])
+            self.assertNotIn("secret-marker", result.stderr)
+            self.assertNotIn("second line", result.stderr)
 
 
 if __name__ == "__main__":

@@ -22,15 +22,15 @@ Require Node.js 22.4+ and export the intended receiver's exact `TARGET_THREAD_ID
 
 Use the server that owns the live turn. The sender refuses its own `CODEX_THREAD_ID`. Container, host, WSL and native Windows each have their own paths and sockets. For a receiver on another machine with no reachable endpoint, [run the sender on that machine over SSH](ssh.md) with the receiver's home.
 
-The local socket route requires `codex app-server proxy --sock PATH`, verified in Codex 0.163.0. The sender starts the native proxy or queue command without a shell, bypassing aliases. On Windows it resolves `codex.exe` or the npm JS launcher. Set `CODEX_BIN` to a native executable or `.js`/`.mjs`/`.cjs` launcher when required, including the bundled executable if only Desktop is installed. The proxy relays WebSocket bytes through a local bridge.
+The local socket route requires `codex app-server proxy --sock PATH`, verified in Codex 0.163.0. The sender starts the native proxy or queue command without a shell, bypassing aliases. On Windows it resolves `codex.exe`, the npm JS launcher, or the Desktop-bundled WindowsApps `codex.exe`. Set `CODEX_BIN` to a native executable or `.js`/`.mjs`/`.cjs` launcher when required. The proxy relays WebSocket bytes through a local bridge.
 
-Direct WebSocket connections cannot supply custom authentication headers. Use an authorized alternate client if the endpoint requires them; keep tokens out of endpoint URLs. See [raw App Server requests](codex.md) when needed.
+For authenticated direct `ws://` or `wss://` endpoints (such as `codex app-server --ws-auth capability-token`), supply `TARGET_CODEX_AUTH_TOKEN` or `TARGET_CODEX_AUTH_TOKEN_FILE` (read as UTF-8, trimmed). The sender transmits `Authorization: Bearer <token>` on the WebSocket upgrade (and forwards it via `--remote-auth-token-env` on `--remote` queue fallback) without echoing tokens or placing them in URLs or command arguments. See [raw App Server requests](codex.md) when needed.
 
 ## Desktop message stays queued
 
 1. **Handle the existing message.** In the receiving Desktop chat, find it in the queue above the composer and use **Steer** if offered. This can apply the existing item to the current turn. During compaction, Desktop may have to wait. [Desktop queue controls](https://learn.chatgpt.com/docs/prompting#steering-and-queuing) · [Compaction behavior](https://learn.chatgpt.com/docs/changelog?date=2026-10-15)
 2. **Check the route for the next message.** Desktop's **Settings → General → Follow-up behavior** controls its composer. The external `codex queue` command always adds a queued item. Use [the read-only check](#check-the-live-route) to diagnose whether the sender can reach the live chat. Check the existing queue or turn before resending the same text. [CLI queue command](https://learn.chatgpt.com/docs/developer-commands#codex-queue)
-3. **For recurring sends.** A private stdio Desktop can use [local queue fallback](#queue-fallback) with the receiver's home. For automatic delivery into a busy turn, connect the Desktop and sender to the same reachable App Server.
+3. **For recurring sends.** A private stdio Desktop (always used by default on Windows Desktop, where `CODEX_APP_SERVER_USE_LOCAL_DAEMON` is ignored) falls back to [local queue](#queue-fallback) with the receiver's home; pass `--verify-pickup` to distinguish prompt consumption from busy, interrupted, or unloaded threads. For automatic live delivery into a busy turn, connect Desktop and the sender to the same reachable App Server via `CODEX_APP_SERVER_WS_URL`.
 
 ### Connect Desktop and the sender to one server
 
@@ -50,7 +50,19 @@ CODEX_APP_SERVER_WS_URL="ws+unix://localhost${socket_path}:/rpc" chatgpt
 
 Open the intended chat in that Desktop instance. Give the sender `TARGET_CODEX_ENDPOINT="unix://$socket_path"`, its exact `TARGET_THREAD_ID`, and the receiver's `TARGET_CODEX_HOME` for fallback. The Desktop URL includes `localhost` and `:/rpc` in the tested build. The sender uses the plain `unix://` path. Confirm that the socket is owned by the receiving user with mode `0600` and that its parent directory has mode `0700`. If the socket path is a symlink, verify the permissions on the resolved socket and its actual parent too. Processes running as the receiving user can still connect. [Read-only check](#check-the-live-route) · [App Server transport](https://learn.chatgpt.com/docs/app-server#protocol)
 
-For repeated use, save the Desktop launch command and receiver endpoint. Start the App Server before Desktop and check the reopened chat. For cross-machine sends to this Unix socket, use SSH to run the sender on the Desktop host. An existing loopback TCP setup can use its verified `ws://127.0.0.1:PORT` endpoint with both clients. Direct TCP without WebSocket authentication makes the endpoint accessible to local processes that can reach the port. [SSH delivery](ssh.md) · [WebSocket authentication](https://learn.chatgpt.com/docs/app-server#protocol)
+For repeated use, save the Desktop launch command and receiver endpoint. Start the App Server before Desktop and check the reopened chat. For cross-machine sends to this Unix socket, use SSH to run the sender on the Desktop host. An existing loopback TCP setup can use its verified `ws://127.0.0.1:PORT` endpoint with both clients; when the server enforces `--ws-auth capability-token`, pass `TARGET_CODEX_AUTH_TOKEN_FILE` to `steer-codex.mjs`. Direct TCP without WebSocket authentication makes the endpoint accessible to local processes that can reach the port. [SSH delivery](ssh.md) · [WebSocket authentication](https://learn.chatgpt.com/docs/app-server#protocol)
+
+### Two-way `agy` ↔ Codex Desktop replies
+
+When `agy` sends to Codex Desktop on the same machine, run:
+
+```bash
+node "$SKILL_DIR/scripts/steer-codex.mjs" --auto --arm-reply-self --verify-pickup /path/to/message.txt
+```
+
+- **Sender self-registration:** Whenever `steer-codex.mjs` runs inside an `agy` tool shell (`ANTIGRAVITY_CONVERSATION_ID`, `ANTIGRAVITY_LS_ADDRESS`, `ANTIGRAVITY_CSRF_TOKEN`), it automatically refreshes the caller's live host PID and LS credentials in the private pane registry (`pane-registry.mjs register-self`) without leaking tokens into chat or command arguments.
+- **Automatic reply callback (`--arm-reply-self`):** Arms `<registryRoot>/_callbacks/session__<TARGET_THREAD_ID>.json` pointing back to the caller's session ID so a Codex `Stop` hook dispatches the completed reply back to `agy` via `send-pane.mjs --session <AGY_ID>` without polling rollout files. Optionally pass `--result-file <path>` for structured handoffs.
+- **Explicit mid-turn reply command:** Include a token-free reply line in the message body (`node "$SKILL_DIR/scripts/send-pane.mjs" --session <AGY_ID> --file-pointer <reply.md>`) when the Codex thread should report progress before its turn ends. Note that a Codex thread running under a `read-only` or restricted sandbox may be blocked from reading the pane registry or connecting to loopback `ANTIGRAVITY_LS_ADDRESS`.
 
 ## Check the live route
 
@@ -90,6 +102,13 @@ printf '%s' 'Message text' | node "$SKILL_DIR/scripts/steer-codex.mjs" --auto -
 
 Omit the file or `-` to read exported `MESSAGE`. A file or stdin takes precedence; text, including BOM and trailing newlines, is preserved and never echoed. Empty text is sent as given. Invalid UTF-8 in a file or stdin fails before connecting; use one of those when exact bytes matter, because the environment may already have replaced invalid bytes.
 
+Optional delivery and coordination flags:
+
+- `--file-pointer <path> [--summary "<1-line>"]`: send a compact pointer to an existing file instead of inlining its text.
+- `--auto-file-pointer [--spill-bytes <N>] [--spill-dir <dir>]`: spill payloads larger than `--spill-bytes` (default `2048`) atomically (`0600`) to disk and deliver a compact pointer + summary, keeping large briefs out of `codex queue --message=` arguments and Windows' 32,767-char command-line cap.
+- `--arm-reply-self` / `--arm-reply-to <pane_id> [--reply-socket <sock>] [--result-file <path>]`: arm a one-shot callback under `<registryRoot>/_callbacks/session__<TARGET_THREAD_ID>.json` for Codex's `Stop` hook (cleaned up automatically if pre-send validation fails).
+- `--verify-pickup[=SECS]`: after `--auto` falls back to `queued`, poll local `queue_1.sqlite` (read-only) for up to `SECS` (default `12`, max `60`) to report whether Desktop consumed the item (`pickup: "consumed"`) or left it queued (`still_queued_busy`, `still_queued_interrupted`, `still_queued_unloaded_or_idle`, or `unverified`).
+
 When the thread is loaded, the sender makes one [`turn/start`](codex.md#start) request. The App Server chooses whether to start or steer when handling the request. Its acknowledgement identifies the receiving turn. Use `--auto --no-queue` when the caller requires live delivery.
 
 To require an existing active turn, omit `--auto`. The sender checks the live thread status and newest turn without loading item bodies. Only that turn is eligible, even if older history is still marked in progress after a restart. The server rejects a stale or changed `expectedTurnId`. Each request waits at most 5 seconds within a 15-second total budget.
@@ -105,7 +124,7 @@ Fallback is attempted only before a live message request is sent. An explicit RP
 | JSON `status` | Exit | Meaning |
 |---|---|---|
 | `accepted` | 0 | The App Server acknowledged live delivery into the returned turn. |
-| `queued` | 0 | Native Codex acknowledged a queue item for the exact thread. `queueId` identifies the item and `reason` identifies the live-route failure. |
+| `queued` | 0 | Native Codex acknowledged a queue item for the exact thread. `queueId` identifies the item and `reason` identifies the live-route failure. With `--verify-pickup`, `pickup` reports `consumed`, `still_queued_busy`, `still_queued_interrupted`, `still_queued_unloaded_or_idle`, or `unverified` (plus `pickup_hint` when still queued). |
 | `not_sent` | 1 | Failed before attempting message submission. |
 | `rejected` | 1 | The server explicitly rejected the input request. |
 | `unconfirmed` | 2 | The sender attempted delivery or launched the queue command and could not confirm the outcome. |

@@ -17,6 +17,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Add `detectHostPid`, `registerSelfPane` (plus `pane-registry.mjs register-self`), Codex rollout assistant extraction, and `--arm-reply-self` to `agent-messaging` (`pane-registry.mjs` / `send-pane.mjs`), and extend `steer-codex.mjs` with automatic sender self-registration, WebSocket Bearer authentication (`TARGET_CODEX_AUTH_TOKEN` / `TARGET_CODEX_AUTH_TOKEN_FILE`), `--arm-reply-self` / `--arm-reply-to`, `--file-pointer` / `--auto-file-pointer`, WindowsApps bundled `codex.exe` discovery, safe closed-enum queue error classification, and `--verify-pickup` read-only `queue_1.sqlite` / rollout consumption verification.
 - Add `skills/agent-executors/scripts/spawn-executor.mjs` (cross-platform 1-command WezTerm executor launcher: resolves planner window without `/proc`, strips inherited `NO_COLOR`/`CLAUDE*`/`ANTIGRAVITY_*`, verifies same-window placement and `Transcript saving is off`, sets tab title, polls TUI readiness locally, arms pane-keyed one-shot callbacks under `<registryRoot>/_callbacks/`, and delivers the initial task in-process via `sendWeztermText`). Register `scripts/tests/test_spawn_executor.py` in validation CI.
 - Add one-shot callback and bounded transcript extraction helpers (`callbackDir`, `armAgentCallback`, `extractLastAssistantText`) to `pane-registry.mjs`, plus `--from-transcript`, `--file-pointer`, `--auto-file-pointer` (`--spill-bytes`, `--spill-dir`), `--arm-reply-to`, `--require-idle`, and `--quiet` flags to `send-pane.mjs`.
 - Add cross-platform pane registry helpers (`pane-registry.mjs`), a unified native-first pane router (`send-pane.mjs`), a guarded WezTerm terminal fallback sender (`send-wezterm.mjs`), and `send-agy.mjs --check` / optional pre-send `ConversationService/GetConversation` run-state probing to `agent-messaging` (plus `references/wezterm.md`). Register offline tests for WezTerm fallback guardrails, pane routing, and Antigravity state probing in validation CI.
@@ -47,6 +48,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Fix `agy ↔ Codex Desktop` messaging breakdowns on Windows in `agent-messaging`: resolve real host ancestor PIDs across Linux/macOS/Windows instead of recording short-lived hook wrapper shells, auto-backfill live `agy` LS credentials from tool shells into the private pane registry, rescue stale-PID `agy` registrations via bounded `GetConversation` probing before reporting `not_found`, and surface `stale_registration` / `missing_agy_ls_credentials` diagnostics clearly without leaking tokens.
 - Make `agent-scaffold verify` reject lingering v1 scaffold lines in `.gitignore` and `.gitattributes`, matching the existing plan/upgrade contract and preserving unrelated project rules during repair.
 - Default to standalone Feishu file messages for downloadable handoffs and distinguish message read-back, file integrity, and recipient client visibility.
 - Preserve permissions of existing caller-selected auto-file-pointer spill directories while keeping new spill files private on POSIX.

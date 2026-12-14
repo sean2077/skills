@@ -7,7 +7,7 @@ description: "Message existing Claude Code, Codex CLI/Desktop or Google Antigrav
 
 Prefer your host's built-in messaging when verified for that target. Otherwise pick the narrowest route below; message text, replies, and workflow stay caller-owned.
 
-For local WezTerm panes, start with [`send-pane.mjs`](references/wezterm.md#unified-pane-router) (`--list`, `--check`, `--pane`/`--name`/`--session`; opt-in `--fallback-terminal` only after a pre-submission failure). Token savers: `--from-transcript`, `--auto-file-pointer` / `--file-pointer <path>`, `--arm-reply-to <pane>`, and `--quiet`.
+For local WezTerm panes, start with [`send-pane.mjs`](references/wezterm.md#unified-pane-router) (`--list`, `--check`, `--pane`/`--name`/`--session`; opt-in `--fallback-terminal` only after a pre-submission failure). Token savers and callbacks: `--from-transcript`, `--auto-file-pointer` / `--file-pointer <path>`, `--arm-reply-self` / `--arm-reply-to <pane>`, and `--quiet`. When `agy` messages Codex Desktop, prefer `steer-codex.mjs --auto --arm-reply-self --verify-pickup` (auto-registers live `agy` credentials in the private pane registry and verifies queue pickup).
 
 | Receiver | Route | Effect | Reference |
 |---|---|---|---|
