@@ -38,6 +38,8 @@ const usage = [
   "--file-pointer <path> [--summary <text>]: send a compact file pointer instead of inlining.",
   "--auto-file-pointer [--spill-bytes <N>] [--spill-dir <dir>]: spill large messages (>2048 B) to a private file and send a pointer.",
   "--arm-reply-self | --arm-reply-to <pane_id> [--reply-socket <sock>] [--result-file <path>]: arm a one-shot Stop-hook callback for TARGET_THREAD_ID.",
+  "--keep-callback: do not auto-disarm caller callbacks targeting TARGET_THREAD_ID after delivery.",
+  "--unlink-input: unlink the positional regular input file after attempting delivery.",
   "--quiet | -q: emit a compact single-line summary on success to minimize caller context tokens.",
   "Target: TARGET_THREAD_ID and TARGET_CODEX_ENDPOINT or TARGET_CODEX_HOME.",
   "For local queue fallback, set the receiver's absolute TARGET_CODEX_HOME.",
@@ -63,6 +65,8 @@ function parseArgs(argv) {
   let armReplyTo = null;
   let replySocket = null;
   let resultFile = null;
+  let keepCallback = false;
+  let unlinkInput = false;
   const positional = [];
 
   const readOptValue = (arg, idx, flagName) => {
@@ -116,6 +120,10 @@ function parseArgs(argv) {
       autoFilePointer = true;
     } else if (arg === "--arm-reply-self") {
       armReplySelf = true;
+    } else if (arg === "--keep-callback") {
+      keepCallback = true;
+    } else if (arg === "--unlink-input") {
+      unlinkInput = true;
     } else if (arg === "--file-pointer" || arg.startsWith("--file-pointer=")) {
       const r = readOptValue(arg, i, "--file-pointer");
       if (r.error) return { error: r.error };
@@ -179,6 +187,8 @@ function parseArgs(argv) {
     armReplyTo,
     replySocket,
     resultFile,
+    keepCallback,
+    unlinkInput,
     positional,
   };
 }
@@ -190,7 +200,7 @@ if ((rawArgs[0] === "--help" || rawArgs[0] === "-h") && rawArgs.length === 1) {
 }
 
 let ws, bridge, proxy, pending, rejectOpen, fatal;
-let closing = false, attemptedMethod, nextId = 0, cancelQueue, cancelPickup;
+let closing = false, attemptedMethod, nextId = 0, cancelQueue, cancelPickup, unlinkInputPath = null;
 const connections = new Set();
 let deadline;
 const threadUuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
@@ -904,7 +914,9 @@ async function run() {
     opts.filePointer !== null ||
     opts.autoFilePointer ||
     opts.armReplySelf ||
-    opts.armReplyTo !== null
+    opts.armReplyTo !== null ||
+    opts.keepCallback ||
+    opts.unlinkInput
   )) {
     throw new Error("Invalid arguments. Run with --help for usage.");
   }
@@ -928,6 +940,15 @@ async function run() {
   }
   if (opts.positional.length > 0 && opts.filePointer !== null) {
     throw new Error("Specify at most one of positional file/- or --file-pointer");
+  }
+  if (
+    opts.unlinkInput &&
+    (opts.checkOnly || opts.filePointer !== null || opts.positional.length !== 1 || opts.positional[0] === "-")
+  ) {
+    throw new Error("--unlink-input requires a positional regular file path");
+  }
+  if (opts.unlinkInput) {
+    unlinkInputPath = opts.positional[0];
   }
 
   const [major, minor] = process.versions.node.split(".").map(Number);
@@ -996,14 +1017,17 @@ async function run() {
     }
   }
 
+  let selfInfo = null;
+  if (regMod) {
+    try {
+      selfInfo = regMod.resolveSelfPane(process.env);
+    } catch {}
+  }
+
   if (!opts.checkOnly && (opts.armReplySelf || opts.armReplyTo !== null)) {
     if (!regMod) {
       throw new Error("Cannot arm callback: sibling pane-registry.mjs is not available");
     }
-    let selfInfo = null;
-    try {
-      selfInfo = regMod.resolveSelfPane(process.env);
-    } catch {}
     let cbTarget;
     if (opts.armReplySelf) {
       const selfSession =
@@ -1072,6 +1096,22 @@ async function run() {
     } else if (callbackArmError) {
       result.callback_armed = false;
       result.callback_error = callbackArmError;
+    }
+    if (regMod && !opts.checkOnly && !opts.keepCallback && typeof regMod.disarmSelfCallbacks === "function") {
+      try {
+        const dis = regMod.disarmSelfCallbacks({
+          targetCodexThread: threadId,
+          self: selfInfo,
+          env: process.env,
+          platform: process.platform,
+          homeDir: os.homedir(),
+        });
+        if (dis.disarmed > 0) {
+          result.callbacks_disarmed = dis.disarmed;
+        }
+      } catch {
+        // Best-effort callback disarm must never fail a delivered send.
+      }
     }
     return result;
   };
@@ -1151,6 +1191,7 @@ function formatQuietLine(result) {
   if (result.queueId) parts.push(`queue=${result.queueId}`);
   if (result.pickup) parts.push(`pickup=${result.pickup}`);
   if (result.callback_armed) parts.push("cb=armed");
+  if (result.callbacks_disarmed) parts.push(`disarmed=${result.callbacks_disarmed}`);
   if (result.spilled_to) parts.push(`spill=${result.spilled_to}`);
   if (result.pickup && result.pickup !== "consumed" && result.pickup_hint) {
     parts.push(`hint=${JSON.stringify(result.pickup_hint)}`);
@@ -1175,6 +1216,15 @@ catch (error) {
   stream = process.stderr;
 } finally {
   closeLiveConnection();
+  if (unlinkInputPath) {
+    try {
+      if (lstatSync(unlinkInputPath).isFile()) {
+        unlinkSync(unlinkInputPath);
+      }
+    } catch {
+      // Best-effort cleanup of caller-owned temporary input file.
+    }
+  }
 }
 if (output !== null) {
   const rendered = exitCode === 0 && parsedCliFlags.quiet

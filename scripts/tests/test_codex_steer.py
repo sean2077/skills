@@ -1047,6 +1047,53 @@ class CodexSteerTests(unittest.TestCase):
         p_idle = self.assert_status(res_idle, "queued", 0)
         self.assertEqual("still_queued_unloaded_or_idle", p_idle.get("pickup"))
 
+    def test_steer_codex_auto_disarms_matching_codex_callback_and_unlinks_input(self):
+        panes_dir = self.work / "panes-disarm-codex"
+        cb_dir = panes_dir / "_callbacks"
+        cb_dir.mkdir(parents=True)
+        receiver_home = self.work / "codex-home-disarm"
+        receiver_home.mkdir()
+        caller_conv = "agy-conv-disarm-1"
+        cb_file = cb_dir / f"session__{caller_conv}.json"
+        cb_payload = json.dumps({
+            "version": 1,
+            "target": {"codex_thread": THREAD, "codex_home": str(receiver_home)},
+            "sender_label": "agy (pane 0)",
+            "armed_at": 4_102_444_800_000,
+        })
+
+        env = self.env.copy()
+        env.pop("TARGET_CODEX_ENDPOINT", None)
+        env.update({
+            "TARGET_CODEX_HOME": str(receiver_home),
+            "AGENT_PANES_DIR": str(panes_dir),
+            "ANTIGRAVITY_CONVERSATION_ID": caller_conv,
+        })
+
+        # 1) --keep-callback keeps the caller's callback intact.
+        cb_file.write_text(cb_payload, encoding="utf-8")
+        res_keep = self.run_sender(None, "--queue", "--keep-callback", env=env)
+        p_keep = self.assert_status(res_keep, "queued", 0)
+        self.assertNotIn("callbacks_disarmed", p_keep)
+        self.assertTrue(cb_file.exists())
+
+        # 2) Explicit reply without --keep-callback auto-disarms matching codex_thread callback & unlinks input file.
+        msg_file = self.work / "temp-to-codex.txt"
+        msg_file.write_text("Round 2 ready for review", encoding="utf-8")
+        env_no_msg = {k: v for k, v in env.items() if k != "MESSAGE"}
+        res_disarm = self.run_sender(None, "--queue", "--unlink-input", str(msg_file), env=env_no_msg)
+        p_disarm = self.assert_status(res_disarm, "queued", 0)
+        self.assertEqual(1, p_disarm.get("callbacks_disarmed"))
+        self.assertFalse(cb_file.exists())
+        self.assertFalse(msg_file.exists())
+
+        # 3) --unlink-input rejects invalid combinations without deleting any file.
+        keep_file = self.work / "do-not-delete.txt"
+        keep_file.write_text("safe", encoding="utf-8")
+        res_bad = self.run_sender(None, "--check", "--unlink-input", str(keep_file), env=env_no_msg)
+        self.assert_status(res_bad, "not_sent", 1)
+        self.assertTrue(keep_file.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

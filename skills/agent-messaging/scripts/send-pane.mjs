@@ -582,34 +582,49 @@ async function runCli() {
             : "peer";
       let cbTarget;
       if (opts.armReplySelf) {
-        const selfSession =
+        const directSession =
           process.env.ANTIGRAVITY_CONVERSATION_ID ||
           process.env.CLAUDE_CODE_SESSION_ID ||
-          resolvedSelf?.session_id ||
           "";
+        const codexThread = !directSession ? String(process.env.CODEX_THREAD_ID || "").trim() : "";
+        const selfSession = directSession || (!codexThread ? resolvedSelf?.session_id || "" : "");
         const selfPane =
           process.env.WEZTERM_PANE ||
           (resolvedSelf?.pane_id !== null && resolvedSelf?.pane_id !== undefined ? String(resolvedSelf.pane_id) : "");
-        if (!selfSession && !selfPane) {
+        if (!selfSession && !codexThread && !selfPane) {
           return {
             ok: false,
             result: {
               exitCode: 1,
               payload: {
                 status: "not_sent",
-                message: "Cannot arm --arm-reply-self without a detectable sender session ID or WezTerm pane",
+                message: "Cannot arm --arm-reply-self without a detectable sender session ID, Codex thread ID, or WezTerm pane",
               },
               opts,
             },
           };
         }
-        // Prefer session targeting when available so non-WezTerm receivers (e.g. Codex Desktop) route back natively.
-        cbTarget = {
-          pane: selfSession ? "" : selfPane,
-          socket: selfSession ? "" : replySock,
-          session: selfSession,
-          name: "",
-        };
+        if (codexThread) {
+          const codexHome = String(process.env.CODEX_HOME || "").trim() || path.join(os.homedir(), ".codex");
+          const codexSqliteHome = String(process.env.CODEX_SQLITE_HOME || "").trim();
+          cbTarget = {
+            pane: "",
+            socket: "",
+            session: "",
+            name: "",
+            codex_thread: codexThread,
+            codex_home: codexHome,
+            ...(codexSqliteHome ? { codex_sqlite_home: codexSqliteHome } : {}),
+          };
+        } else {
+          // Prefer session targeting when available so non-WezTerm receivers (e.g. Codex Desktop) route back natively.
+          cbTarget = {
+            pane: selfSession ? "" : selfPane,
+            socket: selfSession ? "" : replySock,
+            session: selfSession,
+            name: "",
+          };
+        }
       } else {
         cbTarget = {
           pane: String(opts.armReplyTo),

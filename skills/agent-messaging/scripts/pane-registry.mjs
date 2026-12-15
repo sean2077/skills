@@ -596,8 +596,12 @@ export function armAgentCallback({
   const targetSocket = nonEmptyString(target.socket) || "";
   const targetSession = nonEmptyString(target.session) || "";
   const targetName = nonEmptyString(target.name) || "";
-  if (!targetPane && !targetSession && !targetName) {
-    throw new Error("Callback target requires at least one of pane, session, or name");
+  const targetCodexThread = nonEmptyString(target.codex_thread) || "";
+  const targetCodexHome = nonEmptyString(target.codex_home) || "";
+  const targetCodexSqliteHome = nonEmptyString(target.codex_sqlite_home) || "";
+  const targetCodexEndpoint = nonEmptyString(target.codex_endpoint) || "";
+  if (!targetPane && !targetSession && !targetName && !targetCodexThread) {
+    throw new Error("Callback target requires at least one of pane, session, name, or codex_thread");
   }
 
   let filename = null;
@@ -637,6 +641,10 @@ export function armAgentCallback({
       socket: targetSocket,
       session: targetSession,
       name: targetName,
+      ...(targetCodexThread ? { codex_thread: targetCodexThread } : {}),
+      ...(targetCodexHome ? { codex_home: targetCodexHome } : {}),
+      ...(targetCodexSqliteHome ? { codex_sqlite_home: targetCodexSqliteHome } : {}),
+      ...(targetCodexEndpoint ? { codex_endpoint: targetCodexEndpoint } : {}),
     },
     sender_label: nonEmptyString(senderLabel) || "",
     result_file: nonEmptyString(resultFile) || "",
@@ -682,12 +690,20 @@ export function pruneStaleFiles(
   return removed;
 }
 
-function callbackTargetMatches(cbTarget, { targetRecord, targetPane, targetSession, targetName, targetSocket, platform }) {
+function callbackTargetMatches(cbTarget, { targetRecord, targetPane, targetSession, targetName, targetSocket, targetCodexThread, platform }) {
   if (!cbTarget || typeof cbTarget !== "object") return false;
+  const cbCodexThread = nonEmptyString(cbTarget.codex_thread);
   const cbSession = nonEmptyString(cbTarget.session);
   const cbPane = cbTarget.pane !== null && cbTarget.pane !== undefined ? nonEmptyString(String(cbTarget.pane)) : null;
   const cbName = nonEmptyString(cbTarget.name);
   const cbSocket = nonEmptyString(cbTarget.socket);
+
+  if (cbCodexThread) {
+    const deliveredThread = nonEmptyString(targetCodexThread);
+    if (deliveredThread && deliveredThread.toLowerCase() === cbCodexThread.toLowerCase()) {
+      return true;
+    }
+  }
 
   if (cbSession) {
     const deliveredSessions = [
@@ -732,6 +748,7 @@ export function disarmSelfCallbacks({
   targetSession = null,
   targetName = null,
   targetSocket = null,
+  targetCodexThread = null,
   self = null,
   env = process.env,
   platform = process.platform,
@@ -779,6 +796,7 @@ export function disarmSelfCallbacks({
         targetSession,
         targetName,
         targetSocket,
+        targetCodexThread,
         platform,
       })
     ) {

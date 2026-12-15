@@ -1305,6 +1305,32 @@ class SendPaneRouterTests(unittest.TestCase):
         self.assertEqual("127.0.0.1:46666", root_after["native"]["ls_address"])
         self.assertEqual(AGY_CSRF, root_after["native"]["csrf_token"])
 
+    def test_send_pane_arm_reply_self_from_codex_thread_arms_codex_target(self):
+        addr, _ = self.start_agy_http("RUN_STATE_IDLE")
+        self.register("42", "agy", session_id="conv-recv-42", session_name="recv-42", native={
+            "ls_address": addr, "csrf_token": AGY_CSRF, "conversation_id": "conv-recv-42",
+        })
+        codex_tid = "01a27820-2b36-7e73-a329-ff5f63ad4fa4"
+        codex_home = str(self.work / "sender-codex-home")
+        codex_env = {
+            **self.env,
+            "MESSAGE": "Please start Round 2",
+            "CODEX_THREAD_ID": codex_tid,
+            "CODEX_HOME": codex_home,
+        }
+        codex_env.pop("WEZTERM_PANE", None)
+        codex_env.pop("WEZTERM_UNIX_SOCKET", None)
+        codex_env.pop("ANTIGRAVITY_CONVERSATION_ID", None)
+        codex_env.pop("CLAUDE_CODE_SESSION_ID", None)
+        res = self.run_router("--session", "conv-recv-42", "--arm-reply-self", env=codex_env)
+        self.assertEqual(0, res.returncode, res.stderr)
+        self.assertTrue(json.loads(res.stdout).get("callback_armed"))
+        cb = json.loads((self.panes_dir / "_callbacks" / "session__conv-recv-42.json").read_text(encoding="utf-8"))
+        self.assertEqual(codex_tid, cb["target"]["codex_thread"])
+        self.assertEqual(codex_home, cb["target"]["codex_home"])
+        self.assertEqual("", cb["target"]["session"])
+        self.assertEqual("", cb["target"]["pane"])
+
 
 if __name__ == "__main__":
     unittest.main()
