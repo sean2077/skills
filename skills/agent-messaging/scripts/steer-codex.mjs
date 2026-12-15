@@ -766,6 +766,12 @@ async function verifyQueuePickup({ queueId, threadId, home, waitSecs }) {
   }
 
   let DatabaseSync;
+  const origEmitWarning = process.emitWarning;
+  process.emitWarning = (warning, ...args) => {
+    const msg = typeof warning === "string" ? warning : warning?.message || "";
+    if (/SQLite is an experimental feature/i.test(msg)) return;
+    return origEmitWarning.call(process, warning, ...args);
+  };
   try {
     ({ DatabaseSync } = await import("node:sqlite"));
   } catch {
@@ -773,6 +779,8 @@ async function verifyQueuePickup({ queueId, threadId, home, waitSecs }) {
       pickup: "unverified",
       pickup_hint: "Built-in node:sqlite unavailable in this Node build; inspect the target thread directly",
     };
+  } finally {
+    process.emitWarning = origEmitWarning;
   }
 
   let db = null;

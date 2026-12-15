@@ -820,7 +820,7 @@ class CodexSteerTests(unittest.TestCase):
             res = self.run_sender(fixture, "--auto", "--file-pointer", str(brief), "--summary", "Design summary", env=env)
             self.assert_status(res, "accepted", 0)
             sent_text = fixture.messages[-1]["params"]["input"][0]["text"]
-            self.assertIn(str(brief.resolve()), sent_text)
+            self.assertIn(os.path.abspath(brief), sent_text)
             self.assertIn("Summary: Design summary", sent_text)
 
         spill_dir = self.work / "spill"
@@ -862,7 +862,7 @@ class CodexSteerTests(unittest.TestCase):
         self.assertTrue(cb_path.is_file())
         cb = json.loads(cb_path.read_text(encoding="utf-8"))
         self.assertEqual("agy-caller-conv", cb["target"]["session"])
-        self.assertEqual(str(result_file.resolve()), cb["result_file"])
+        self.assertEqual(os.path.abspath(result_file), cb["result_file"])
         self.assertEqual(TURN, cb["expected_turn_id"])
         self.assertNotIn("queue_id", cb)
         # Self-registration wrote the caller's live LS credentials privately.
