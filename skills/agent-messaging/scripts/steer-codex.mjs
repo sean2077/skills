@@ -642,6 +642,18 @@ function stripWinExtendedPrefix(filePath) {
   return filePath.startsWith("\\\\?\\") ? filePath.slice(4) : filePath;
 }
 
+const ROLLOUT_TAIL_WINDOWS = [128 * 1024, 1024 * 1024];
+const ACTIVE_ROLLOUT_EVENT_TYPES = new Set([
+  "item_started",
+  "item_completed",
+  "agent_reasoning",
+  "agent_message",
+  "exec_command_begin",
+  "exec_command_end",
+  "token_count",
+  "user_message",
+]);
+
 function inspectRolloutState(rolloutPath) {
   const clean = stripWinExtendedPrefix(rolloutPath);
   if (!clean) return null;
@@ -654,27 +666,59 @@ function inspectRolloutState(rolloutPath) {
   try {
     const st = fstatSync(fd);
     if (!st.isFile() || st.size <= 0) return null;
-    const win = Math.min(st.size, 128 * 1024);
-    const buf = Buffer.allocUnsafe(win);
-    const n = readSync(fd, buf, 0, win, st.size - win);
-    const lines = buf.subarray(0, n).toString("utf8").split(/\r?\n/);
-    if (st.size > win && lines.length > 0) lines.shift();
-    for (let i = lines.length - 1; i >= 0; i -= 1) {
-      const line = lines[i].trim();
-      if (!line) continue;
-      let obj;
-      try { obj = JSON.parse(line); } catch { continue; }
-      if (obj?.type === "event_msg" && typeof obj.payload?.type === "string") {
-        const pt = obj.payload.type;
-        if (pt === "task_started") return "busy";
-        if (pt === "turn_aborted") return "interrupted";
-        if (pt === "task_complete") return "idle";
+    let sawActiveTurnActivity = false;
+    let lastTruncatedHead = false;
+    for (const windowBytes of ROLLOUT_TAIL_WINDOWS) {
+      const win = Math.min(st.size, windowBytes);
+      const offset = st.size - win;
+      lastTruncatedHead = offset > 0;
+      const buf = Buffer.allocUnsafe(win);
+      let bytesRead = 0;
+      while (bytesRead < win) {
+        const n = readSync(fd, buf, bytesRead, win - bytesRead, offset + bytesRead);
+        if (n <= 0) break;
+        bytesRead += n;
       }
+      const lines = buf.subarray(0, bytesRead).toString("utf8").split(/\r?\n/);
+      if (lastTruncatedHead && lines.length > 0) lines.shift();
+      for (let i = lines.length - 1; i >= 0; i -= 1) {
+        const line = lines[i].trim();
+        if (!line) continue;
+        let obj;
+        try { obj = JSON.parse(line); } catch { continue; }
+        if (obj?.type === "event_msg" && typeof obj.payload?.type === "string") {
+          const pt = obj.payload.type;
+          if (pt === "task_started") return "busy";
+          if (pt === "turn_aborted") return "interrupted";
+          if (pt === "task_complete") return "idle";
+          if (ACTIVE_ROLLOUT_EVENT_TYPES.has(pt)) sawActiveTurnActivity = true;
+        } else if (
+          obj?.type === "response_item" ||
+          obj?.type === "turn_context" ||
+          obj?.type === "token_usage_record" ||
+          obj?.type === "world_state"
+        ) {
+          sawActiveTurnActivity = true;
+        }
+      }
+      if (!lastTruncatedHead) break;
     }
+    // A multi-megabyte active turn can push task_started past the 1 MiB tail window,
+    // while completed or aborted turns terminate with task_complete / turn_aborted at the tail.
+    if (lastTruncatedHead && sawActiveTurnActivity) return "busy";
     return "unknown";
   } finally {
     try { closeSync(fd); } catch {}
   }
+}
+
+function resolveLocalQueueDb(reason, endpoint, home) {
+  const isRemote =
+    reason === "thread_not_loaded" ||
+    (reason === "direct_queue" && !home && Boolean(endpoint) && !endpoint.startsWith("unix://"));
+  if (isRemote) return "";
+  const sqliteBase = process.env.TARGET_CODEX_SQLITE_HOME || home;
+  return findSqliteFile(sqliteBase, "queue_1.sqlite") || (home && findSqliteFile(home, "queue_1.sqlite")) || "";
 }
 
 function resolveRolloutPath(DatabaseSync, sqliteBase, home, threadId) {
@@ -933,6 +977,8 @@ async function run() {
   // Fail-open self-registration when invoked from a live agy/claude tool shell
   // so Codex Desktop can always resolve our live native endpoint when replying.
   let armedCallbackPath = null;
+  let callbackArmError = null;
+  let cbSpec = null;
   const regMod = !opts.checkOnly ? await loadPaneRegistryModule() : null;
   if (regMod && !process.env.AGENT_PANES_DISABLE_SELF_REGISTER) {
     try {
@@ -979,7 +1025,9 @@ async function run() {
         name: "",
       };
     }
-    const armed = regMod.armAgentCallback({
+    // Defer writing the callback file until delivery succeeds so it binds to the
+    // exact queue_id (or turn_id) and cannot be prematurely consumed by an earlier turn.
+    cbSpec = {
       sessionId: threadId,
       target: cbTarget,
       senderLabel: `codex (${threadId.slice(0, 8)})`,
@@ -988,14 +1036,21 @@ async function run() {
       env: process.env,
       platform: process.platform,
       homeDir: os.homedir(),
-    });
-    armedCallbackPath = armed.path;
+    };
   }
 
-  const cleanupUnusedCallback = () => {
-    if (armedCallbackPath && !attemptedMethod) {
-      try { unlinkSync(armedCallbackPath); } catch {}
-      armedCallbackPath = null;
+  const armCallbackAfterAck = ({ queueId = "", queueDb = "", expectedTurnId = "" } = {}) => {
+    if (!cbSpec) return;
+    try {
+      const armed = regMod.armAgentCallback({
+        ...cbSpec,
+        queueId,
+        queueDb,
+        expectedTurnId,
+      });
+      armedCallbackPath = armed.path;
+    } catch (error) {
+      callbackArmError = error?.message || "Failed to write one-shot callback";
     }
   };
 
@@ -1006,71 +1061,79 @@ async function run() {
     }
     if (armedCallbackPath) {
       result.callback_armed = true;
+    } else if (callbackArmError) {
+      result.callback_armed = false;
+      result.callback_error = callbackArmError;
     }
     return result;
   };
 
-  try {
-    if (opts.directQueue) {
-      const queued = await queueFallback("direct_queue", threadId, text, endpoint, home, authToken);
-      if (opts.verifyPickupSecs !== null) {
-        const pickupInfo = await verifyQueuePickup({
-          queueId: queued.queueId,
-          threadId,
-          home,
-          waitSecs: opts.verifyPickupSecs,
-        });
-        Object.assign(queued, pickupInfo);
-      }
-      return attachMetadata(queued);
+  if (opts.directQueue) {
+    const queued = await queueFallback("direct_queue", threadId, text, endpoint, home, authToken);
+    armCallbackAfterAck({
+      queueId: queued.queueId,
+      queueDb: resolveLocalQueueDb(queued.reason, endpoint, home),
+    });
+    if (opts.verifyPickupSecs !== null) {
+      const pickupInfo = await verifyQueuePickup({
+        queueId: queued.queueId,
+        threadId,
+        home,
+        waitSecs: opts.verifyPickupSecs,
+      });
+      Object.assign(queued, pickupInfo);
     }
-
-    try {
-      await connectToLoadedThread(threadId, endpoint, localPath, authToken);
-      if (opts.automatic) {
-        // The server chooses start or steer atomically against its live turn.
-        const result = await request("turn/start", { threadId, input: [{ type: "text", text }] });
-        const turnId = result?.turn?.id;
-        if (typeof turnId !== "string" || !turnId) throw new Error("Missing turn input acknowledgement");
-        return attachMetadata({ status: "accepted", threadId, turnId });
-      }
-    } catch (error) {
-      if (!opts.automatic || opts.liveOnly || attemptedMethod || !(error instanceof RouteError)) throw error;
-      const queued = await queueFallback(error.reason, threadId, text, endpoint, home, authToken);
-      if (opts.verifyPickupSecs !== null) {
-        const pickupInfo = await verifyQueuePickup({
-          queueId: queued.queueId,
-          threadId,
-          home,
-          waitSecs: opts.verifyPickupSecs,
-        });
-        Object.assign(queued, pickupInfo);
-      }
-      return attachMetadata(queued);
-    }
-
-    const summary = await request("thread/read", { threadId, includeTurns: false });
-    if (summary?.thread?.id !== threadId) throw new Error("Invalid target thread metadata");
-    const runtimeStatus = summary.thread.status?.type;
-    if (opts.checkOnly && runtimeStatus === "idle") return { status: "idle", threadId };
-    if (runtimeStatus !== "active") throw new Error("Target thread has no active turn; nothing was sent");
-    // A restart can leave older history marked inProgress. Only the newest turn
-    // is a candidate, and expectedTurnId guards against a stale or changed turn.
-    const turns = await request("thread/turns/list", { threadId, limit: 1, sortDirection: "desc", itemsView: "notLoaded" });
-    if (!Array.isArray(turns?.data)) throw new Error("Invalid active-turn list");
-    const [active] = turns.data;
-    if (turns.data.length !== 1 || active?.status !== "inProgress" || typeof active.id !== "string" || !active.id) {
-      throw new Error("No unique active turn; nothing was sent");
-    }
-    const turnId = active.id;
-    if (opts.checkOnly) return { status: "active", threadId, turnId };
-    const result = await request("turn/steer", { threadId, expectedTurnId: turnId, input: [{ type: "text", text }] });
-    if (result?.turnId !== turnId) throw new Error("Missing or mismatched steer acknowledgement");
-    return attachMetadata({ status: "accepted", threadId, turnId });
-  } catch (error) {
-    cleanupUnusedCallback();
-    throw error;
+    return attachMetadata(queued);
   }
+
+  try {
+    await connectToLoadedThread(threadId, endpoint, localPath, authToken);
+    if (opts.automatic) {
+      // The server chooses start or steer atomically against its live turn.
+      const result = await request("turn/start", { threadId, input: [{ type: "text", text }] });
+      const turnId = result?.turn?.id;
+      if (typeof turnId !== "string" || !turnId) throw new Error("Missing turn input acknowledgement");
+      armCallbackAfterAck({ expectedTurnId: turnId });
+      return attachMetadata({ status: "accepted", threadId, turnId });
+    }
+  } catch (error) {
+    if (!opts.automatic || opts.liveOnly || attemptedMethod || !(error instanceof RouteError)) throw error;
+    const queued = await queueFallback(error.reason, threadId, text, endpoint, home, authToken);
+    armCallbackAfterAck({
+      queueId: queued.queueId,
+      queueDb: resolveLocalQueueDb(queued.reason, endpoint, home),
+    });
+    if (opts.verifyPickupSecs !== null) {
+      const pickupInfo = await verifyQueuePickup({
+        queueId: queued.queueId,
+        threadId,
+        home,
+        waitSecs: opts.verifyPickupSecs,
+      });
+      Object.assign(queued, pickupInfo);
+    }
+    return attachMetadata(queued);
+  }
+
+  const summary = await request("thread/read", { threadId, includeTurns: false });
+  if (summary?.thread?.id !== threadId) throw new Error("Invalid target thread metadata");
+  const runtimeStatus = summary.thread.status?.type;
+  if (opts.checkOnly && runtimeStatus === "idle") return { status: "idle", threadId };
+  if (runtimeStatus !== "active") throw new Error("Target thread has no active turn; nothing was sent");
+  // A restart can leave older history marked inProgress. Only the newest turn
+  // is a candidate, and expectedTurnId guards against a stale or changed turn.
+  const turns = await request("thread/turns/list", { threadId, limit: 1, sortDirection: "desc", itemsView: "notLoaded" });
+  if (!Array.isArray(turns?.data)) throw new Error("Invalid active-turn list");
+  const [active] = turns.data;
+  if (turns.data.length !== 1 || active?.status !== "inProgress" || typeof active.id !== "string" || !active.id) {
+    throw new Error("No unique active turn; nothing was sent");
+  }
+  const turnId = active.id;
+  if (opts.checkOnly) return { status: "active", threadId, turnId };
+  const result = await request("turn/steer", { threadId, expectedTurnId: turnId, input: [{ type: "text", text }] });
+  if (result?.turnId !== turnId) throw new Error("Missing or mismatched steer acknowledgement");
+  armCallbackAfterAck({ expectedTurnId: turnId });
+  return attachMetadata({ status: "accepted", threadId, turnId });
 }
 
 function formatQuietLine(result) {

@@ -1223,6 +1223,88 @@ class SendPaneRouterTests(unittest.TestCase):
         self.assertFalse(old_f.exists())
         self.assertTrue(new_f.exists())
 
+    def test_register_self_isolates_agy_child_conversation_and_backfills_root_creds(self):
+        sock = "/tmp/gui-sock-child"
+        live_pid = os.getpid()
+        root_dir = self.panes_dir / "gui-sock-child"
+        root_dir.mkdir(parents=True)
+        root_file = root_dir / "0.json"
+        root_file.write_text(
+            json.dumps({
+                "version": 1,
+                "harness": "agy",
+                "pane_id": "0",
+                "wezterm_socket": sock,
+                "instance_key": "gui-sock-child",
+                "pid": live_pid,
+                "cwd": "/repo",
+                "session_id": "conv-root-0",
+                "session_name": "coordinator",
+                "updated_at": 1000,
+                "workspace_vars": True,
+                "native": {"conversation_id": "conv-root-0"},
+            }),
+            encoding="utf-8",
+        )
+        out = subprocess.run(
+            [
+                NODE,
+                "--input-type=module",
+                "-e",
+                f"""
+                import * as reg from {json.dumps(REGISTRY.as_uri())};
+                const childRes = reg.registerSelfPane({{
+                  rootDir: {json.dumps(str(self.panes_dir))},
+                  env: {{
+                    ANTIGRAVITY_CONVERSATION_ID: "conv-worker-1",
+                    ANTIGRAVITY_ROOT_CONVERSATION_ID: "conv-root-0",
+                    ANTIGRAVITY_LS_ADDRESS: "127.0.0.1:46666",
+                    ANTIGRAVITY_CSRF_TOKEN: {json.dumps(AGY_CSRF)},
+                    WEZTERM_PANE: "0",
+                    WEZTERM_UNIX_SOCKET: {json.dumps(sock)},
+                  }},
+                  platform: "linux",
+                  pid: {live_pid},
+                  force: true,
+                }});
+                const switchRes = reg.registerSelfPane({{
+                  rootDir: {json.dumps(str(self.panes_dir))},
+                  env: {{
+                    ANTIGRAVITY_CONVERSATION_ID: "conv-root-next",
+                    ANTIGRAVITY_ROOT_CONVERSATION_ID: "conv-root-next",
+                    WEZTERM_PANE: "0",
+                    WEZTERM_UNIX_SOCKET: {json.dumps(sock)},
+                  }},
+                  platform: "linux",
+                  pid: {live_pid},
+                  force: true,
+                }});
+                console.log(JSON.stringify({{ childRes, switchRes }}));
+                """,
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertNotIn(AGY_CSRF, out.stdout)
+        data = json.loads(out.stdout)
+        self.assertTrue(data["childRes"]["ok"])
+        self.assertEqual("_nosock", data["childRes"]["record"]["instance_key"])
+        self.assertEqual("conv-worker-1", data["childRes"]["record"]["session_id"])
+        child_file = self.panes_dir / "_nosock" / "conv-worker-1.json"
+        self.assertTrue(child_file.is_file())
+        child_raw = json.loads(child_file.read_text(encoding="utf-8"))
+        self.assertEqual("127.0.0.1:46666", child_raw["native"]["ls_address"])
+        self.assertEqual(AGY_CSRF, child_raw["native"]["csrf_token"])
+
+        # Same-PID root conversation switch kept backfilled LS creds from the child step.
+        self.assertTrue(data["switchRes"]["ok"])
+        self.assertTrue(data["switchRes"]["record"]["native_ready"])
+        root_after = json.loads(root_file.read_text(encoding="utf-8"))
+        self.assertEqual("conv-root-next", root_after["session_id"])
+        self.assertEqual("127.0.0.1:46666", root_after["native"]["ls_address"])
+        self.assertEqual(AGY_CSRF, root_after["native"]["csrf_token"])
+
 
 if __name__ == "__main__":
     unittest.main()
