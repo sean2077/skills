@@ -579,6 +579,9 @@ export function armAgentCallback({
   senderLabel = "",
   resultFile = "",
   fallbackTerminal = false,
+  queueId = "",
+  queueDb = "",
+  expectedTurnId = "",
   skillsDir = DEFAULT_MESSAGING_SKILLS_DIR,
   env = process.env,
   platform = process.platform,
@@ -623,6 +626,10 @@ export function armAgentCallback({
   const dir = callbackDir({ env, platform, homeDir, rootDir: root });
   const filePath = path.join(dir, filename);
 
+  const cleanQueueId = nonEmptyString(queueId);
+  const cleanQueueDb = nonEmptyString(queueDb);
+  const cleanExpectedTurnId = nonEmptyString(expectedTurnId);
+
   const payload = {
     version: 1,
     target: {
@@ -634,6 +641,9 @@ export function armAgentCallback({
     sender_label: nonEmptyString(senderLabel) || "",
     result_file: nonEmptyString(resultFile) || "",
     fallback_terminal: Boolean(fallbackTerminal),
+    ...(cleanQueueId ? { queue_id: cleanQueueId } : {}),
+    ...(cleanQueueDb ? { queue_db: cleanQueueDb } : {}),
+    ...(cleanExpectedTurnId ? { expected_turn_id: cleanExpectedTurnId } : {}),
     skills_dir: nonEmptyString(skillsDir) || DEFAULT_MESSAGING_SKILLS_DIR,
     armed_at: typeof armedAt === "number" && Number.isFinite(armedAt) ? armedAt : Date.now(),
   };
@@ -1255,6 +1265,7 @@ export function registerSelfPane(opts = {}) {
   const pidChecker = opts.pidChecker ?? isPidAlive;
 
   const agyConvId = nonEmptyString(env?.ANTIGRAVITY_CONVERSATION_ID);
+  const agyRootConvId = nonEmptyString(env?.ANTIGRAVITY_ROOT_CONVERSATION_ID);
   const ccSessionId = nonEmptyString(env?.CLAUDE_CODE_SESSION_ID);
 
   let harness = null;
@@ -1268,6 +1279,10 @@ export function registerSelfPane(opts = {}) {
   } else {
     return { ok: false, reason: "no_self_harness", message: "No active Antigravity or Claude Code session identity in environment" };
   }
+
+  // Child / swarm-worker agy conversations share the host WezTerm pane and PID
+  // with their root conversation and must never overwrite the root pane record.
+  const isAgyChild = harness === "agy" && Boolean(agyRootConvId && agyRootConvId !== sessionId);
 
   const agyLs = nonEmptyString(env?.ANTIGRAVITY_LS_ADDRESS);
   const agyCsrf = typeof env?.ANTIGRAVITY_CSRF_TOKEN === "string" && env.ANTIGRAVITY_CSRF_TOKEN.length > 0
@@ -1287,13 +1302,16 @@ export function registerSelfPane(opts = {}) {
     }
   }
 
-  let paneId = nonEmptyString(env?.WEZTERM_PANE);
-  let socket = nonEmptyString(env?.WEZTERM_UNIX_SOCKET);
-  if (paneId && !/^\d+$/.test(paneId)) paneId = null;
+  let envPaneId = nonEmptyString(env?.WEZTERM_PANE);
+  let envSocket = nonEmptyString(env?.WEZTERM_UNIX_SOCKET);
+  if (envPaneId && !/^\d+$/.test(envPaneId)) envPaneId = null;
+
+  let paneId = isAgyChild ? null : envPaneId;
+  let socket = isAgyChild ? null : envSocket;
 
   // Recover existing WezTerm pane location (even if its previous PID went stale)
   // so tool shells that strip WEZTERM_* update the pane record in place instead of creating a _nosock duplicate.
-  if (!paneId || !socket) {
+  if (!isAgyChild && (!paneId || !socket)) {
     const existingAll = listRegisteredPanes({
       env,
       platform,
@@ -1337,9 +1355,8 @@ export function registerSelfPane(opts = {}) {
 
   const existing = readRawRecordFile(filePath);
   const sameSession = Boolean(existing && existing.harness === harness && existing.session_id === sessionId);
-  const prevNative = sameSession && existing.native && typeof existing.native === "object" ? existing.native : {};
-
-  const existingPid = sameSession ? parsePositivePid(existing.pid) : null;
+  const existingRecordPid = existing && existing.harness === harness ? parsePositivePid(existing.pid) : null;
+  const existingPid = sameSession ? existingRecordPid : null;
   const resolvedPid = parsePositivePid(opts.pid) ?? detectHostPid(harness, {
     env,
     platform,
@@ -1348,6 +1365,54 @@ export function registerSelfPane(opts = {}) {
     ppid: opts.ppid,
     ancestorWalker: opts.ancestorWalker,
   });
+  const sameAgyProcess = Boolean(
+    harness === "agy" &&
+    existing &&
+    existing.harness === "agy" &&
+    existingRecordPid !== null &&
+    resolvedPid !== null &&
+    existingRecordPid === resolvedPid &&
+    pidChecker(existingRecordPid),
+  );
+  const prevNative = (sameSession || sameAgyProcess) && existing.native && typeof existing.native === "object"
+    ? existing.native
+    : {};
+
+  // When a child agy conversation shares the host process with its root pane,
+  // backfill missing LS credentials onto the root pane record without altering its session_id.
+  if (isAgyChild && envPaneId && envSocket && agyLs && agyCsrf) {
+    try {
+      const rootKey = instanceKeyFromSocket(envSocket, platform);
+      const rootPath = pApi.join(rootDir, rootKey, `${envPaneId}.json`);
+      const rootExisting = readRawRecordFile(rootPath);
+      const rootPid = rootExisting ? parsePositivePid(rootExisting.pid) : null;
+      const rootNative = rootExisting?.native && typeof rootExisting.native === "object" ? rootExisting.native : {};
+      if (
+        rootExisting &&
+        rootExisting.harness === "agy" &&
+        rootExisting.session_id === agyRootConvId &&
+        rootPid !== null &&
+        resolvedPid !== null &&
+        rootPid === resolvedPid &&
+        pidChecker(rootPid) &&
+        (nonEmptyString(rootNative.ls_address) !== agyLs || rootNative.csrf_token !== agyCsrf)
+      ) {
+        const updatedRoot = {
+          ...rootExisting,
+          updated_at: now,
+          native: {
+            ...rootNative,
+            ls_address: agyLs,
+            csrf_token: agyCsrf,
+            conversation_id: nonEmptyString(rootNative.conversation_id) || agyRootConvId,
+          },
+        };
+        writePrivateFileAtomic(rootPath, JSON.stringify(updatedRoot) + "\n", platform);
+      }
+    } catch {
+      // Best-effort root credential backfill.
+    }
+  }
 
   const native = {};
   if (harness === "agy") {

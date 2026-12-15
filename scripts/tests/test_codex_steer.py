@@ -863,6 +863,8 @@ class CodexSteerTests(unittest.TestCase):
         cb = json.loads(cb_path.read_text(encoding="utf-8"))
         self.assertEqual("agy-caller-conv", cb["target"]["session"])
         self.assertEqual(str(result_file.resolve()), cb["result_file"])
+        self.assertEqual(TURN, cb["expected_turn_id"])
+        self.assertNotIn("queue_id", cb)
         # Self-registration wrote the caller's live LS credentials privately.
         reg_files = list(panes_dir.glob("*/*.json"))
         reg_files = [f for f in reg_files if f.parent.name != "_callbacks"]
@@ -962,6 +964,88 @@ class CodexSteerTests(unittest.TestCase):
         # 3) --queue cannot combine with --auto or --no-queue.
         res_conflict = self.run_sender(None, "--queue", "--auto", env=env)
         self.assert_status(res_conflict, "not_sent", 1)
+
+    def test_queued_arm_reply_self_binds_queue_id_and_queue_db(self):
+        panes_dir = self.work / "panes-queue-cb"
+        panes_dir.mkdir()
+        receiver_home = self.work / "codex-home-cb"
+        receiver_home.mkdir()
+        queue_db = receiver_home / "queue_1.sqlite"
+        con = sqlite3.connect(queue_db)
+        con.execute("CREATE TABLE queued_items (id TEXT PRIMARY KEY, thread_id TEXT)")
+        con.commit()
+        con.close()
+
+        env = self.env.copy()
+        env.pop("TARGET_CODEX_ENDPOINT", None)
+        env.update({
+            "TARGET_CODEX_HOME": str(receiver_home),
+            "AGENT_PANES_DIR": str(panes_dir),
+            "ANTIGRAVITY_CONVERSATION_ID": "agy-root-conv",
+        })
+        res = self.run_sender(None, "--queue", "--arm-reply-self", env=env)
+        payload = self.assert_status(res, "queued", 0)
+        self.assertTrue(payload.get("callback_armed"))
+
+        cb_path = panes_dir / "_callbacks" / f"session__{THREAD}.json"
+        self.assertTrue(cb_path.is_file())
+        cb = json.loads(cb_path.read_text(encoding="utf-8"))
+        self.assertEqual("agy-root-conv", cb["target"]["session"])
+        self.assertEqual(QUEUE, cb["queue_id"])
+        self.assertEqual(str(queue_db), cb["queue_db"])
+        self.assertNotIn("expected_turn_id", cb)
+
+        # Pre-send failure does not write a callback file.
+        cb_path.unlink()
+        bad_env = env.copy()
+        bad_env["TARGET_CODEX_HOME"] = str(self.work / "missing-codex-home")
+        res_fail = self.run_sender(None, "--queue", "--arm-reply-self", env=bad_env)
+        self.assert_status(res_fail, "not_sent", 1)
+        self.assertFalse(cb_path.exists())
+
+    def test_verify_pickup_classifies_large_active_rollout_as_busy(self):
+        receiver_home = self.work / "codex-home-large"
+        receiver_home.mkdir()
+        queue_db = receiver_home / "queue_1.sqlite"
+        state_db = receiver_home / "state_5.sqlite"
+        rollout = receiver_home / "large-rollout.jsonl"
+
+        con_q = sqlite3.connect(queue_db)
+        con_q.execute("CREATE TABLE queued_items (id TEXT PRIMARY KEY, thread_id TEXT)")
+        con_q.execute("INSERT INTO queued_items (id, thread_id) VALUES (?, ?)", (QUEUE, THREAD))
+        con_q.commit()
+        con_q.close()
+
+        con_s = sqlite3.connect(state_db)
+        con_s.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT)")
+        con_s.execute("INSERT INTO threads (id, rollout_path) VALUES (?, ?)", (THREAD, str(rollout)))
+        con_s.commit()
+        con_s.close()
+
+        # >1.2 MiB active turn pushes task_started past the 1 MiB tail window.
+        padding_line = json.dumps({
+            "type": "response_item",
+            "payload": {"type": "custom_tool_call_output", "output": "x" * 2048},
+        }) + "\n"
+        with rollout.open("w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"type": "event_msg", "payload": {"type": "task_started"}}) + "\n")
+            for _ in range(650):
+                fh.write(padding_line)
+        self.assertGreater(rollout.stat().st_size, 1_200_000)
+
+        env = self.env.copy()
+        env.pop("TARGET_CODEX_ENDPOINT", None)
+        env["TARGET_CODEX_HOME"] = str(receiver_home)
+        res_busy = self.run_sender(None, "--queue", "--verify-pickup=1", env=env)
+        p_busy = self.assert_status(res_busy, "queued", 0)
+        self.assertEqual("still_queued_busy", p_busy.get("pickup"))
+
+        # Appending task_complete at the tail immediately classifies the large rollout as idle.
+        with rollout.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"type": "event_msg", "payload": {"type": "task_complete"}}) + "\n")
+        res_idle = self.run_sender(None, "--queue", "--verify-pickup=1", env=env)
+        p_idle = self.assert_status(res_idle, "queued", 0)
+        self.assertEqual("still_queued_unloaded_or_idle", p_idle.get("pickup"))
 
 
 if __name__ == "__main__":
