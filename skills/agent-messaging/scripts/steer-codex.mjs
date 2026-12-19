@@ -1190,9 +1190,16 @@ function formatQuietLine(result) {
   if (result.turnId) parts.push(`turn=${result.turnId}`);
   if (result.queueId) parts.push(`queue=${result.queueId}`);
   if (result.pickup) parts.push(`pickup=${result.pickup}`);
-  if (result.callback_armed) parts.push("cb=armed");
+  if (result.callback_armed === true) {
+    parts.push("cb=armed");
+  } else if (result.callback_armed === false) {
+    parts.push("cb=failed");
+  }
   if (result.callbacks_disarmed) parts.push(`disarmed=${result.callbacks_disarmed}`);
   if (result.spilled_to) parts.push(`spill=${result.spilled_to}`);
+  if (result.callback_armed === false && result.callback_error) {
+    parts.push(`cb_error=${JSON.stringify(result.callback_error)}`);
+  }
   if (result.pickup && result.pickup !== "consumed" && result.pickup_hint) {
     parts.push(`hint=${JSON.stringify(result.pickup_hint)}`);
   }

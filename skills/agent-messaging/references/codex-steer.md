@@ -110,11 +110,11 @@ Optional delivery and coordination flags:
 
 - `--file-pointer <path> [--summary "<1-line>"]`: send a compact pointer to an existing file instead of inlining its text.
 - `--auto-file-pointer [--spill-bytes <N>] [--spill-dir <dir>]`: spill payloads larger than `--spill-bytes` (default `2048`) atomically (`0600`) to disk and deliver a compact pointer + summary, keeping large briefs out of `codex queue --message=` arguments and Windows' 32,767-char command-line cap.
-- `--arm-reply-self` / `--arm-reply-to <pane_id> [--reply-socket <sock>] [--result-file <path>]`: arm a one-shot callback under `<registryRoot>/_callbacks/session__<TARGET_THREAD_ID>.json` for Codex's `Stop` hook (cleaned up automatically if pre-send validation fails).
+- `--arm-reply-self` / `--arm-reply-to <pane_id> [--reply-socket <sock>] [--result-file <path>]`: arm a one-shot callback under `<registryRoot>/_callbacks/session__<TARGET_THREAD_ID>.json` for Codex's `Stop` hook after delivery acknowledgement (if writing the callback fails, delivery still exits 0 and reports `callback_armed: false` / `cb=failed`).
 - `--keep-callback`: preserve caller-owned `_callbacks/` entries targeting `TARGET_THREAD_ID` instead of auto-disarming them after successful delivery.
 - `--unlink-input`: after reading/delivering a positional regular input file, unlink that temporary file in `finally` (enables direct single-hop Stop-hook dispatch to Codex).
 - `--verify-pickup[=SECS]`: after `--auto` queue fallback or `--queue`, poll local `queue_1.sqlite` (read-only, reusing one prepared statement) for up to `SECS` (default `12`, max `60`) to report whether Desktop consumed the item (`pickup: "consumed"`) or left it queued (`still_queued_busy`, `still_queued_interrupted`, `still_queued_unloaded_or_idle`, or `unverified`).
-- `--quiet` / `-q`: emit one compact status line on success (e.g. `ok status=queued thread=... queue=... pickup=consumed cb=armed`) instead of JSON to save caller context tokens.
+- `--quiet` / `-q`: emit one compact status line on success (e.g. `ok status=queued thread=... queue=... pickup=consumed cb=armed`, or `cb=failed cb_error="..."` if callback registration fails after delivery) instead of JSON to save caller context tokens.
 
 When the thread is loaded, the sender makes one [`turn/start`](codex.md#start) request. The App Server chooses whether to start or steer when handling the request. Its acknowledgement identifies the receiving turn. Use `--auto --no-queue` when the caller requires live delivery.
 

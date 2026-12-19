@@ -1094,6 +1094,73 @@ class CodexSteerTests(unittest.TestCase):
         self.assert_status(res_bad, "not_sent", 1)
         self.assertTrue(keep_file.exists())
 
+    def test_callback_arm_failure_preserves_delivery_and_surfaces_in_json_and_quiet(self):
+        # A regular file at <panes_dir>/_callbacks forces armAgentCallback to fail
+        # deterministically across Linux, macOS, and Windows after delivery ack.
+        blocked_panes = self.work / "panes-cb-blocked"
+        blocked_panes.mkdir()
+        (blocked_panes / "_callbacks").write_text("blocker", encoding="utf-8")
+
+        receiver_home = self.work / "codex-home-cb-fail"
+        receiver_home.mkdir()
+        env = self.env.copy()
+        env.update({
+            "TARGET_CODEX_HOME": str(receiver_home),
+            "AGENT_PANES_DIR": str(blocked_panes),
+            "ANTIGRAVITY_CONVERSATION_ID": "agy-cb-fail-conv",
+        })
+
+        # 1) Live accepted delivery: JSON reports callback_armed=false + callback_error, exit 0.
+        with WebSocketFixture("accept") as fixture:
+            res_json = self.run_sender(fixture, "--auto", "--no-queue", "--arm-reply-self", env=env)
+            payload = self.assert_status(res_json, "accepted", 0)
+            self.assertIs(payload.get("callback_armed"), False)
+            self.assertIsInstance(payload.get("callback_error"), str)
+            self.assertTrue(payload["callback_error"].strip())
+
+        # 2) Live accepted delivery in quiet mode (-q): reports cb=failed + cb_error, single line, exit 0.
+        with WebSocketFixture("accept") as fixture:
+            res_quiet = self.run_sender(fixture, "--auto", "--no-queue", "--arm-reply-self", "-q", env=env)
+            self.assertEqual(0, res_quiet.returncode, res_quiet.stderr)
+            self.assertEqual("", res_quiet.stderr)
+            line = res_quiet.stdout.strip()
+            self.assertEqual(1, len(line.splitlines()))
+            self.assertIn("ok status=accepted", line)
+            self.assertIn("cb=failed", line)
+            self.assertNotIn("cb=armed", line)
+            self.assertIn('cb_error="', line)
+            self.assertNotIn(TEXT, line)
+
+        # 3) Queued delivery in quiet mode (-q): reports cb=failed + cb_error without breaking status=queued.
+        env_q = env.copy()
+        env_q.pop("TARGET_CODEX_ENDPOINT", None)
+        res_q_fail = self.run_sender(None, "--queue", "--arm-reply-self", "-q", env=env_q)
+        self.assertEqual(0, res_q_fail.returncode, res_q_fail.stderr)
+        self.assertEqual("", res_q_fail.stderr)
+        q_line = res_q_fail.stdout.strip()
+        self.assertEqual(1, len(q_line.splitlines()))
+        self.assertIn("ok status=queued", q_line)
+        self.assertIn(f"queue={QUEUE}", q_line)
+        self.assertIn("cb=failed", q_line)
+        self.assertNotIn("cb=armed", q_line)
+        self.assertIn('cb_error="', q_line)
+        self.assertNotIn(TEXT, q_line)
+
+        # 4) Healthy quiet delivery still reports cb=armed with no failure tokens.
+        healthy_panes = self.work / "panes-cb-ok"
+        healthy_panes.mkdir()
+        env_ok = env_q.copy()
+        env_ok["AGENT_PANES_DIR"] = str(healthy_panes)
+        res_q_ok = self.run_sender(None, "--queue", "--arm-reply-self", "-q", env=env_ok)
+        self.assertEqual(0, res_q_ok.returncode, res_q_ok.stderr)
+        self.assertEqual("", res_q_ok.stderr)
+        ok_line = res_q_ok.stdout.strip()
+        self.assertEqual(1, len(ok_line.splitlines()))
+        self.assertIn("ok status=queued", ok_line)
+        self.assertIn("cb=armed", ok_line)
+        self.assertNotIn("cb=failed", ok_line)
+        self.assertNotIn("cb_error=", ok_line)
+
 
 if __name__ == "__main__":
     unittest.main()
