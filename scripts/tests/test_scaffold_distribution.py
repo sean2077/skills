@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Retained distribution and attribution checks; not model-performance claims."""
 from __future__ import annotations
+import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -65,6 +67,23 @@ class ScaffoldDistributionTests(unittest.TestCase):
         (self.skill / "SKILL.md").write_text("# Alternate task guidance\nEquivalent meaning.\n")
         validate_agent_scaffold_contract(self.skill)
         self.assertEqual([], errors)
+
+    def test_direct_python_invocation_does_not_emit_pycache(self):
+        repo = Path(self.temp.name) / "repo"
+        repo.mkdir()
+        init = subprocess.run(["git", "init", str(repo)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.assertEqual(0, init.returncode, init.stderr)
+        env = os.environ.copy()
+        env.pop("PYTHONDONTWRITEBYTECODE", None)
+        for cmd in (
+            [sys.executable, str(self.skill / "scripts/harness-core.py"), "plan", "--repo", str(repo), "--json"],
+            [sys.executable, str(self.skill / "scripts/import-subagents.py"), "--repo", str(repo), "--preflight"],
+        ):
+            with self.subTest(cmd=cmd[1]):
+                result = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual([], list(self.skill.rglob("__pycache__")))
+        self.assertEqual([], list(self.skill.rglob("*.pyc")))
 
 
 if __name__ == "__main__":

@@ -15,6 +15,9 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+# Never emit __pycache__/*.pyc into the installed skill directory when invoked directly via python.
+sys.dont_write_bytecode = True
+
 
 SKILL_DIR = Path(__file__).resolve().parents[1]
 GENERATOR_PATH = SKILL_DIR / "assets" / "runtime" / "generate-subagents.py"

@@ -19,6 +19,9 @@ import stat
 import subprocess
 import sys
 import tempfile
+
+# Never emit __pycache__/*.pyc into the installed skill directory when invoked directly via python.
+sys.dont_write_bytecode = True
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
