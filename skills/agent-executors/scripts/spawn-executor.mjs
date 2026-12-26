@@ -629,7 +629,7 @@ async function runCli() {
       parts.push(`Write final evidence to ${resolvedResultFile}.`);
     }
     if (replyPane) {
-      parts.push(`Return the result once via the automatic callback to pane ${replyPane}.`);
+      parts.push(`A Stop hook routes the final result to pane ${replyPane}. Avoid a duplicate reply.`);
     }
     initialTaskText = parts.join(" ");
   }
@@ -797,8 +797,8 @@ async function runCli() {
       });
       if (textRes.launched && !textRes.error && !textRes.timedOut && textRes.code === 0) {
         const screen = classifyStartupScreen(textRes.stdout, {
-          classifyScreenTail: classifyScreenTail,
-          stripAnsi: stripAnsi,
+          classifyScreenTail,
+          stripAnsi,
         });
         if (screen.state === "transcript_saving_off") {
           await killWeztermPane(binary, wezEnv, executorPane);
