@@ -807,6 +807,24 @@ async function executeWeztermOperation({
       },
     };
   }
+  if (skipProcessCheck && harness === "agy" && afterState === "ready") {
+    // A startup redraw can change the status line without accepting a task.
+    const prefix = String(content).replace(/\s+/g, "").slice(0, 32);
+    const screen = stripAnsi(afterRes.stdout).replace(/\s+/g, "");
+    if (!prefix || !screen.includes(prefix)) {
+      return {
+        exitCode: 2,
+        payload: {
+          status: "unconfirmed",
+          reason: "startup_redraw",
+          pane_id: paneStr,
+          harness,
+          title,
+          message: "No task echo or activity after agy startup. Inspect the existing pane before resending.",
+        },
+      };
+    }
+  }
   if (afterRes.stdout === beforeRes.stdout) {
     return {
       exitCode: 2,
