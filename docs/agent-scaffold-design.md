@@ -180,6 +180,8 @@ Protect data during replacement. A path alone does not prove ownership. Compare 
 
 ## Acceptance
 
+See the [implementation comparison](audits/2026-12-26-agent-skills.md) for measured text sizes, CLI runs and limitations.
+
 ### Static comparison
 
 The figures below count Unicode characters after LF normalization, including the final newline. The baseline uses the [existing renderer](../skills/agent-scaffold/scripts/harness-core.py) at the revision above. The candidate uses the example block with sections included by switch. These are design measurements. They do not establish token usage, latency or model quality.
