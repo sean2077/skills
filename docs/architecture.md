@@ -42,6 +42,8 @@ Keep entry points focused and references reachable from `SKILL.md`, directly or 
 
 ## Project-convention ownership
 
+The [Agent Scaffold design specification](agent-scaffold-design.md) records the planned breaking changes and acceptance criteria. The behavior below describes the current installation.
+
 A full scaffold setup combines deterministic single-process asset reconciliation with Agent-authored guidance in the project's existing locations. The managed `AGENTS.md` opening comment records `profile=default|light conventions=on|off release=on|off`; `upgrade` migrates legacy v1 `domains=` headers, `.agents/scaffold.json`, and retired v1 files automatically. [Harness architecture](../skills/agent-scaffold/references/harness-architecture.md) owns layout and migration; [project conventions](../skills/agent-scaffold/references/project-conventions.md) owns guidance adoption and maintenance.
 
 Generic daily rules for enabled features (`conventions=on`, optional `release=on`) ship as installed convention guides and release tooling with one managed route each, so later Agents find them without the catalog. Agent-authored guidance adds only the project facts they defer to and remains project-owned, outside the managed AGENTS block. Preserve existing policies and deliberate guide renames, merges, or removals; repair confirmed drift in their current homes. The installer reports `scope: harness-assets` and `project_guidance: not-assessed`. A successful installation or saved selection does not establish semantic coverage. This repository uses its existing manuals rather than a parallel scaffold-generated documentation tree.
