@@ -47,6 +47,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Wait for a usable agy editor before sending the first executor task and treat a bare startup redraw as unconfirmed. Keep the Codex Desktop planner's session identity out of the child so the executor can address its planner without weakening the self-send guard.
+
 - Prevent `agent-scaffold` from writing `__pycache__/*.pyc` into the installed skill directory when `scripts/harness-core.py` or `scripts/import-subagents.py` is invoked directly with `python` (without `agent-scaffold.sh`'s `PYTHONDONTWRITEBYTECODE=1`), by setting `sys.dont_write_bytecode = True` before dynamic imports.
 - Report post-delivery callback registration failures (`cb=failed` and JSON-quoted `cb_error=...`) in `agent-messaging` `steer-codex.mjs --quiet` / `-q` output without altering delivery status or exit code, and add JSON and quiet regression coverage.
 - Fix `agent-messaging` bidirectional `Codex ↔ agy` callbacks: support `CODEX_THREAD_ID` (`codex_thread` + `codex_home` / optional `codex_sqlite_home`) in `send-pane.mjs --arm-reply-self` and `pane-registry.mjs` (`armAgentCallback` / `disarmSelfCallbacks`), add `--unlink-input`, `--keep-callback`, and matching caller-callback auto-disarm to `steer-codex.mjs`, and document Codex `Stop` hook receipt/audit-log behavior in `references/codex-steer.md` and `references/wezterm.md`.

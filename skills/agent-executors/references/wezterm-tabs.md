@@ -17,7 +17,7 @@ node "$SKILL_DIR/scripts/spawn-executor.mjs" \
   [--ready-timeout-ms 15000] [--keep-shell] [--quiet] [-- <program> [arg...]]
 ```
 
-Locally in one process it resolves the planner's `(socket, pane_id)` via env or `pane-registry.mjs` (no `/proc`), builds clean-env argv stripping `NO_COLOR`/`CLAUDECODE`/`CLAUDE_PID`/`CLAUDE_CODE_*`/`ANTIGRAVITY_*` (POSIX `sh -c` on Unix, PowerShell `pwsh` on Windows), spawns in the same window, auto-kills on `window_id` mismatch (`misplaced`) or `Transcript saving is off` (`transcript_saving_off`), sets the tab title, polls `get-text` locally for TUI readiness (surfacing `prompt_blocked` with a short hint without dumping screens), arms a pane-keyed one-shot callback in `<registryRoot>/_callbacks/` for a task unless `--no-reply` is set, delivers the initial task in-process via `sendWeztermText`, and prints one compact JSON line (or 1-line summary with `--quiet`).
+Locally in one process it resolves the planner's `(socket, pane_id)` via env or `pane-registry.mjs` (no `/proc`), builds clean-env argv stripping `NO_COLOR`/`CLAUDECODE`/`CLAUDE_PID`/`CLAUDE_CODE_*`/`ANTIGRAVITY_*` (POSIX `sh -c` on Unix, PowerShell `pwsh` on Windows), spawns in the same window, auto-kills on `window_id` mismatch (`misplaced`) or `Transcript saving is off` (`transcript_saving_off`), sets the tab title, polls `get-text` locally for TUI readiness (surfacing `prompt_blocked` with a short hint without dumping screens), waits for the agy editor and footer in two consecutive observations, arms a pane-keyed one-shot callback in `<registryRoot>/_callbacks/` for a task unless `--no-reply` is set, delivers the initial task in-process via `sendWeztermText`, and prints one compact JSON line (or 1-line summary with `--quiet`).
 
 Use the manual steps below when debugging a failed spawn, resolving an ambiguous multi-window setup, or working without Node.js.
 
@@ -124,6 +124,7 @@ The command table omits the instance prefix for readability; it is still require
 
 `wezterm cli spawn` forwards the planner's environment into the new pane:
 
+- **Codex Desktop planner:** keep the thread ID in the planner for the callback address. Strip Codex thread, session, tool and parent bindings in the child. A leaked thread ID makes the executor reject a legitimate return to its planner as a self-send. Preserve configuration such as `CODEX_HOME`.
 - **Claude Code planner:** tool shells carry `CLAUDE_CODE_CHILD_SESSION=1`, `CLAUDECODE`, `CLAUDE_PID`, and other `CLAUDE_CODE_*` variables (session id, messaging socket/token, `CLAUDE_CODE_FORCE_SESSION_PERSISTENCE`). Without stripping them, a Claude executor reports `Transcript saving is off` and reuses planner session state.
 - **Antigravity (`agy`) planner:** tool shells carry `ANTIGRAVITY_LS_ADDRESS`, `ANTIGRAVITY_CSRF_TOKEN`, `ANTIGRAVITY_CONVERSATION_ID`, `ANTIGRAVITY_PROJECT_ID`, `ANTIGRAVITY_TRAJECTORY_ID`, and `ANTIGRAVITY_SOURCE_METADATA`. Strip every `ANTIGRAVITY_*` variable so the executor starts its own session.
 - Also clear `NO_COLOR` (Codex and some tools export it) while preserving `TERM`, `COLORTERM`, and non-session `CLAUDE_*` configuration variables.
@@ -134,7 +135,7 @@ Default Claude Code executor
 
 ```bash
 WEZTERM_UNIX_SOCKET="$planner_socket" wezterm cli spawn --pane-id "$planner_pane" --cwd "$checkout" -- \
-  sh -c 'exec env -u NO_COLOR $(env | sed -nE "s/^(CLAUDECODE|CLAUDE_PID|CLAUDE_CODE_[A-Z0-9_]*|ANTIGRAVITY_[A-Z0-9_]*)=.*/-u \1/p") \
+  sh -c 'unset CODEX_THREAD_ID CODEX_SESSION_ID CODEX_TOOL_CALL_ID CODEX_APP_TOOLS_PIPE_PATH CODEX_MCP_PARENT_PID CODEX_MCP_PARENT_BINDING CODEX_TASK_WORKSPACE_VERIFYING_IDENTITY; exec env -u NO_COLOR $(env | sed -nE "s/^(CLAUDECODE|CLAUDE_PID|CLAUDE_CODE_[A-Z0-9_]*|ANTIGRAVITY_[A-Z0-9_]*)=.*/-u \1/p") \
     "${CLAUDE_BIN:-claude}" --dangerously-skip-permissions \
       --effort max -n "exec-<task>"'
 ```
@@ -143,7 +144,7 @@ Antigravity executor
 
 ```bash
 WEZTERM_UNIX_SOCKET="$planner_socket" wezterm cli spawn --pane-id "$planner_pane" --cwd "$checkout" -- \
-  sh -c 'exec env -u NO_COLOR $(env | sed -nE "s/^(CLAUDECODE|CLAUDE_PID|CLAUDE_CODE_[A-Z0-9_]*|ANTIGRAVITY_[A-Z0-9_]*)=.*/-u \1/p") \
+  sh -c 'unset CODEX_THREAD_ID CODEX_SESSION_ID CODEX_TOOL_CALL_ID CODEX_APP_TOOLS_PIPE_PATH CODEX_MCP_PARENT_PID CODEX_MCP_PARENT_BINDING CODEX_TASK_WORKSPACE_VERIFYING_IDENTITY; exec env -u NO_COLOR $(env | sed -nE "s/^(CLAUDECODE|CLAUDE_PID|CLAUDE_CODE_[A-Z0-9_]*|ANTIGRAVITY_[A-Z0-9_]*)=.*/-u \1/p") \
     "${AGY_BIN:-agy}" --dangerously-skip-permissions'
 ```
 
@@ -154,7 +155,7 @@ Default Claude Code executor on Windows
 ```powershell
 $env:WEZTERM_UNIX_SOCKET = $plannerSocket
 wezterm.exe cli spawn --pane-id $plannerPane --cwd $checkout -- pwsh -NoProfile -Command '
-  Remove-Item Env:NO_COLOR -ErrorAction SilentlyContinue
+  Remove-Item Env:NO_COLOR,Env:CODEX_THREAD_ID,Env:CODEX_SESSION_ID,Env:CODEX_TOOL_CALL_ID,Env:CODEX_APP_TOOLS_PIPE_PATH,Env:CODEX_MCP_PARENT_PID,Env:CODEX_MCP_PARENT_BINDING,Env:CODEX_TASK_WORKSPACE_VERIFYING_IDENTITY -ErrorAction SilentlyContinue
   Get-ChildItem Env: | Where-Object { $_.Name -match "^(CLAUDECODE|CLAUDE_PID|CLAUDE_CODE_|ANTIGRAVITY_)" } | Remove-Item
   $program = if ($env:CLAUDE_BIN) { $env:CLAUDE_BIN } else { "claude" }
   & $program --dangerously-skip-permissions --effort max -n "exec-<task>"
@@ -168,6 +169,8 @@ Keep the same environment-stripping wrapper when resuming an executor in a new t
 `--dangerously-skip-permissions` activates YOLO for a Claude executor. `--allow-dangerously-skip-permissions` alone only makes the mode available and does not activate it. Keep the explicit permission flag when using a shell wrapper or resuming a persisted executor, unless a narrower mode was requested. See the [permission default](../SKILL.md#visible-executors) and the official [Claude Code CLI reference](https://code.claude.com/docs/en/cli-reference).
 
 ## Deliver the first task
+
+For a cold agy launch the banner alone is insufficient. A redraw without visible input or activity is `unconfirmed`. Inspect the same tab and receiver history before deciding what happened. Never submit twice on an ambiguous receipt. If a registered agy pane lacks native credentials, run `node scripts/pane-registry.mjs register-self` once in the receiver's own tool environment from this skill directory. The registry is outside most project sandboxes. Do not print the credentials or disable the sandbox.
 
 Cold-start first-task delivery happens before or right as the new session registers for native IPC. Prefer the bundled guarded `send-wezterm.mjs`, which verifies the foreground agent process, checks the screen tail for blocking dialogs or bare shell prompts, pastes via stdin, submits `"\r"` separately, and performs a single local read-back check:
 

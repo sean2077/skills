@@ -122,7 +122,7 @@ if (sub === "send-text") {
   if (args.includes("--no-paste")) {
     const seq = state.screens || [];
     const last = seq.length > 0 ? seq[seq.length - 1] : "";
-    state.post_send_screen = last + "\n❯ submitted\n✶ Working… (esc to interrupt)\n";
+    state.post_send_screen = state.only_redraw ? last + "\nQuota refreshed" : last + "\n❯ submitted\n✶ Working… (esc to interrupt)\n";
     writeFileSync(statePath, JSON.stringify(state));
   }
   process.exit(0);
@@ -332,6 +332,36 @@ class SpawnExecutorTests(unittest.TestCase):
         send_calls = [c for c in self.calls() if c["argv"][2] == "send-text"]
         self.assertEqual("Check repository health and report.", send_calls[0]["stdin"])
 
+    def test_agy_launch_waits_for_a_stable_editor_not_the_banner(self):
+        self.write_state(screens=[
+            "Antigravity CLI 1.6.4\n", READY_AGY_SCREEN,
+            "Antigravity CLI 1.6.4\nConnecting…\n",
+            "Antigravity CLI 1.6.4\n> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\nagy v1.6.4\n",
+        ])
+        cp = self.run_spawner("--cwd", self.checkout, "--title", "Cold", "--harness", "agy",
+                              "--planner-pane", "2", "--planner-socket", self.socket, "--task", "Check once")
+        self.assertEqual(0, cp.returncode, cp.stderr)
+        calls = [c["argv"][2] for c in self.calls()]
+        self.assertGreaterEqual(calls[:calls.index("send-text")].count("get-text"), 5)
+        self.assertEqual(calls.count("send-text"), 2)
+
+    def test_agy_status_redraw_is_not_submission_evidence(self):
+        self.write_state(screens=[READY_AGY_SCREEN], only_redraw=True)
+        cp = self.run_spawner("--cwd", self.checkout, "--title", "Cold", "--harness", "agy",
+                              "--planner-pane", "2", "--planner-socket", self.socket, "--task", "Check once")
+        self.assertEqual(2, cp.returncode, cp.stderr)
+        report = json.loads(cp.stderr)
+        self.assertEqual("unconfirmed", report["delivery"])
+        self.assertEqual("armed", report["callback"])
+        self.assertEqual(sum(c["argv"][2] == "send-text" for c in self.calls()), 2)
+
+    def test_agy_banner_followed_by_dialog_never_receives_a_paste(self):
+        self.write_state(screens=["Antigravity CLI 1.6.4\n"] * 3 + ["Do you trust the files in this folder?\n"])
+        cp = self.run_spawner("--cwd", self.checkout, "--title", "Cold", "--harness", "agy",
+                              "--planner-pane", "2", "--planner-socket", self.socket, "--task", "Never paste")
+        self.assertEqual(json.loads(cp.stderr)["status"], "prompt_blocked")
+        self.assertFalse(any(c["argv"][2] == "send-text" for c in self.calls()))
+
     def test_desktop_reply_uses_thread_not_anchor_pane(self):
         env = dict(self.env, CODEX_THREAD_ID="desktop-fixture", CODEX_HOME=str(self.work))
         cp = self.run_spawner("--cwd", self.checkout, "--title", "Desktop",
@@ -533,12 +563,16 @@ class SpawnExecutorTests(unittest.TestCase):
     def test_manager_command_and_arguments_reach_the_executor(self):
         self.write_state(screens=[READY_CLAUDE_SCREEN])
         # Stand in for a profile manager and observe exactly what the pane would run.
-        session_vars = ("NO_COLOR", "CLAUDECODE", "CLAUDE_PID", "CLAUDE_CODE_CHILD_SESSION", "ANTIGRAVITY_CSRF_TOKEN")
+        session_vars = (
+            "NO_COLOR", "CLAUDECODE", "CLAUDE_PID", "CLAUDE_CODE_CHILD_SESSION", "ANTIGRAVITY_CSRF_TOKEN",
+            "CODEX_THREAD_ID", "CODEX_SESSION_ID", "CODEX_TOOL_CALL_ID", "CODEX_APP_TOOLS_PIPE_PATH",
+            "CODEX_MCP_PARENT_PID", "CODEX_MCP_PARENT_BINDING", "CODEX_TASK_WORKSPACE_VERIFYING_IDENTITY",
+        )
         probe = self.work / "profile manager.py"
         probe.write_text(
             "import json, os, sys\n"
             f"inherited = [name for name in {session_vars!r} if name in os.environ]\n"
-            "print(json.dumps([sys.argv[1:], inherited, os.getenv('CLAUDE_CONFIG_DIR')]))\n",
+            "print(json.dumps([sys.argv[1:], inherited, os.getenv('CLAUDE_CONFIG_DIR'), os.getenv('CODEX_HOME')]))\n",
             encoding="utf-8",
         )
         prefix = ["run", "O’Brien's work & $HOME", "", "--", "claude", "--help"]
@@ -546,6 +580,7 @@ class SpawnExecutorTests(unittest.TestCase):
         env.update(dict.fromkeys(session_vars, "inherited"))
         env["CLAUDE_BIN"] = "unused-env-wrapper"
         env["CLAUDE_CONFIG_DIR"] = str(self.work / "config dir")
+        env["CODEX_HOME"] = str(self.work / "codex config")
         res = self.run_spawner(
             "--cwd", self.checkout, "--title", "Work account",
             "--planner-pane", "2", "--planner-socket", self.socket,
@@ -559,7 +594,8 @@ class SpawnExecutorTests(unittest.TestCase):
             spawn[spawn.index("--") + 1:],
             env=env, capture_output=True, text=True, check=True, timeout=15,
         )
-        args, inherited, config_dir = json.loads(run.stdout)
+        args, inherited, config_dir, codex_home = json.loads(run.stdout)
+        self.assertEqual(env["CODEX_HOME"], codex_home)
         self.assertEqual(prefix + ["--permission-mode", "plan", "--effort", "max", "--model", "my-model"], args)
         self.assertEqual([], inherited)
         self.assertEqual(env["CLAUDE_CONFIG_DIR"], config_dir)

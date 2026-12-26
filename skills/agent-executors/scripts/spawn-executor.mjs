@@ -10,6 +10,13 @@ import { DEFAULT_SPILL_BYTES, spillMessage } from "./message-body.mjs";
 const VALID_HARNESSES = new Set(["claude", "agy"]);
 const VALID_PERMISSION_MODES = new Set(["yolo", "default", "acceptEdits", "plan"]);
 
+// The child is a different session. Keep configuration such as CODEX_HOME,
+// but do not let the child mistake its planner for itself on the return trip.
+const CODEX_SESSION_KEYS = [
+  "CODEX_THREAD_ID", "CODEX_SESSION_ID", "CODEX_TOOL_CALL_ID", "CODEX_APP_TOOLS_PIPE_PATH",
+  "CODEX_MCP_PARENT_PID", "CODEX_MCP_PARENT_BINDING", "CODEX_TASK_WORKSPACE_VERIFYING_IDENTITY",
+];
+
 const READY_INDICATOR_PATTERNS = [
   /^\s*[❯›>](?:\s|$)/m,
   /bypass permissions/i,
@@ -146,7 +153,7 @@ export function buildCleanLaunchArgv({
     const shellBin = env?.SPAWN_WINDOWS_SHELL || "pwsh";
     const invocation = `& ${targetArgv.map(psQuote).join(" ")}`;
     const psScript = [
-      "Remove-Item Env:NO_COLOR -ErrorAction SilentlyContinue",
+      `Remove-Item Env:NO_COLOR,${CODEX_SESSION_KEYS.map(k => "Env:" + k).join(",")} -ErrorAction SilentlyContinue`,
       "Get-ChildItem Env: | Where-Object { $_.Name -match '^(CLAUDECODE|CLAUDE_PID|CLAUDE_CODE_|ANTIGRAVITY_)' } | Remove-Item",
       invocation,
     ].join("; ");
@@ -157,6 +164,7 @@ export function buildCleanLaunchArgv({
   }
 
   const unsetLoop =
+    `unset ${CODEX_SESSION_KEYS.join(" ")}; ` +
     'for v in $(env | sed -nE \'s/^(NO_COLOR|CLAUDECODE|CLAUDE_PID|CLAUDE_CODE_[A-Za-z0-9_]*|ANTIGRAVITY_[A-Za-z0-9_]*)=.*/\\1/p\'); do unset "$v"; done';
   const shScript = keepShell
     ? `${unsetLoop}; "$@"; exec "\${SHELL:-sh}"`
@@ -164,7 +172,7 @@ export function buildCleanLaunchArgv({
   return ["sh", "-c", shScript, "spawn-executor", ...targetArgv];
 }
 
-export function classifyStartupScreen(screenText, { classifyScreenTail, stripAnsi }) {
+export function classifyStartupScreen(screenText, { classifyScreenTail, stripAnsi, harness }) {
   const cleaned = stripAnsi(screenText);
   if (/transcript saving is off/i.test(cleaned)) {
     return { state: "transcript_saving_off", hint: "Transcript saving is off" };
@@ -198,6 +206,12 @@ export function classifyStartupScreen(screenText, { classifyScreenTail, stripAns
   }
 
   const tailJoined = nonEmpty.slice(-20).join("\n");
+  // agy draws its banner before the composer is listening for input.
+  if (harness === "agy") {
+    const hasEditor = /^(?:[›❯>])(?:\s|$)/m.test(tailJoined);
+    const hasFooter = /(?:\bagy v\d|shift\+tab to cycle|ask anything|\? for help)/i.test(tailJoined);
+    return { state: hasEditor && hasFooter ? "ready" : "starting", hint: null };
+  }
   if (READY_INDICATOR_PATTERNS.some(re => re.test(tailJoined))) {
     return { state: "ready", hint: null };
   }
@@ -772,6 +786,7 @@ async function runCli() {
     const customPollMs = hasCustomPoll ? parsePollMs(process.env.SPAWN_POLL_MS, 250) : null;
     const deadline = startedAt + opts.readyTimeoutMs;
     let ready = false;
+    let editorSeen = false;
     while (true) {
       if (signalController.aborted) {
         return {
@@ -799,6 +814,7 @@ async function runCli() {
         const screen = classifyStartupScreen(textRes.stdout, {
           classifyScreenTail,
           stripAnsi,
+          harness: opts.harness,
         });
         if (screen.state === "transcript_saving_off") {
           await killWeztermPane(binary, wezEnv, executorPane);
@@ -833,10 +849,13 @@ async function runCli() {
             opts,
           };
         }
-        if (screen.state === "ready") {
+        if (screen.state === "ready" && (opts.harness !== "agy" || editorSeen)) {
           ready = true;
           break;
         }
+        editorSeen = screen.state === "ready";
+      } else {
+        editorSeen = false;
       }
 
       const remaining = deadline - Date.now();
