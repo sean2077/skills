@@ -53,6 +53,7 @@ REQUIRED_ASSETS = frozenset(
         "runtime.hooks",
         "runtime.relink-skills",
         "runtime.subagent-generator",
+        "seed.harness-readme",
     }
 )
 INSTALL_DIRECTORIES = (
@@ -518,7 +519,11 @@ def managed_block_matches(agents_path: Path, template_path: Path, settings: Sett
 
 def new_project(target: Path) -> bool:
     # Only seed repository-wide policy in an empty checkout.
-    return not any(p.name not in (".git", ".worktrees") for p in target.iterdir())
+    if any(p.name not in (".git", ".worktrees") for p in target.iterdir()):
+        return False
+    # An empty directory layout can also result from a sparse or deleted checkout.
+    tracked = _run_git(target, "--no-optional-locks", "ls-files", "-z", "--cached")
+    return tracked.returncode == 0 and not tracked.stdout
 
 
 def line_endings_candidate(target_path: Path, source_path: Path, *, seed: bool = True) -> bytes:
@@ -1293,7 +1298,10 @@ def build_plan(
             if item["id"] == "seed.editorconfig" and not new_project(target):
                 continue
             dest = target / item["target"]
-            checks.append(check_record(item["id"], "present" if os.path.lexists(dest) else "create", item["target"], ""))
+            if os.path.lexists(dest) and (_is_symlink_or_reparse(dest) or not dest.is_file()):
+                checks.append(check_record(item["id"], "attention", item["target"], "resolve a conflicting seed path"))
+            else:
+                checks.append(check_record(item["id"], "present" if dest.exists() else "create", item["target"], ""))
 
     # Retired & deactivated assets
     for rel in _retired_and_deactivated_paths(target, manifest, settings):
@@ -1317,7 +1325,7 @@ def build_plan(
             needs_upgrade = True
         checks.append(rec)
 
-    # Line invariants + retired lines
+    # Line invariants
     for inv in active_line_invariants(manifest, settings):
         try:
             missing = missing_required_lines(target / inv["target"], inv["lines"])
@@ -1389,6 +1397,13 @@ def build_verify(
         )
     except CoreError as exc:
         checks.append(check_record("contract.agents", "fail", "AGENTS.md", "repair malformed markers", detail=str(exc)))
+
+    # A project may customize the maintenance page. Its resident route must still work.
+    maintenance = asset_by_id(manifest, "seed.harness-readme")["target"]
+    page = target / maintenance
+    ready = page.is_file() and not _is_symlink_or_reparse(page)
+    checks.append(check_record("seed.harness-readme", "pass" if ready else "fail", maintenance,
+                               "" if ready else "restore the project maintenance entry or run upgrade"))
 
     # Active copy assets
     active_copy = active_assets(manifest, settings, strategies=("copy",))
@@ -1520,15 +1535,9 @@ def apply_harness(
         summary = "; ".join(f"{c['path']}: {c.get('detail') or c['fix']}" for c in attentions)
         raise CoreError(f"preflight failed — {summary}")
 
-    if mode == "apply":
-        if plan["apply_mode"] == "upgrade":
-            drift = [
-                c
-                for c in plan["checks"]
-                if c["status"] in ("refresh", "remove")
-            ]
-            first = drift[0]["path"] if drift else "AGENTS.md"
-            raise CoreError(f"{first}: managed harness drift requires upgrade")
+    if mode == "apply" and plan["apply_mode"] == "upgrade":
+        first = next(c["path"] for c in plan["checks"] if c["status"] in ("refresh", "remove"))
+        raise CoreError(f"{first}: managed harness drift requires upgrade")
 
     relink = _relink_mod()
     try:
@@ -1537,7 +1546,7 @@ def apply_harness(
         raise CoreError(str(exc)) from exc
 
     seed_project = new_project(target)
-    # 1-2. Compute and write AGENTS.md atomically BEFORE touching CLAUDE.md (non-destructive adoption).
+    # Compute and write AGENTS.md atomically BEFORE touching CLAUDE.md (non-destructive adoption).
     agents = target / "AGENTS.md"
     claude = target / "CLAUDE.md"
     adopted_from_claude = (
@@ -1561,7 +1570,7 @@ def apply_harness(
             atomic_write_bytes(agents, updated_bytes)
     ensure_claude_md_symlink(target, skip_doctor=True, replace_existing=adopted_from_claude)
 
-    # 4. Install / refresh active copy & seed assets (preserving mtime on unchanged files).
+    # Install / refresh active copy & seed assets (preserving mtime on unchanged files).
     for item in active_assets(manifest, settings, strategies=("copy", "seed")):
         src = skill_root / item["source"]
         dest = _require_safe_ancestors(target, item["target"])
@@ -1573,7 +1582,7 @@ def apply_harness(
         else:
             atomic_replace_file(src, dest, executable=item["executable"])
 
-    # 5. On upgrade: remove retired and deactivated managed assets + prune empty dirs.
+    # On upgrade: remove retired and deactivated managed assets + prune empty dirs.
     if mode == "upgrade":
         for rel in _retired_and_deactivated_paths(target, manifest, settings):
             full = _require_safe_ancestors(target, rel)
@@ -1590,14 +1599,14 @@ def apply_harness(
                 except OSError:
                     pass
 
-    # 6. Ensure source directories & .gitkeep seeds.
+    # Ensure source directories & .gitkeep seeds.
     for keep_rel in (".agents/skills/.gitkeep", ".agents/subagents/.gitkeep"):
         keep = _require_safe_ancestors(target, keep_rel)
         keep.parent.mkdir(parents=True, exist_ok=True)
         if not os.path.lexists(keep):
             atomic_write_bytes(keep, b"")
 
-    # 7. Reconcile .gitattributes (EOL block + line invariants) in ONE atomic write.
+    # Reconcile .gitattributes (EOL block + line invariants) in ONE atomic write.
     eol_asset = asset_by_id(manifest, "contract.line-endings")
     gitattr_path = target / eol_asset["target"]
     eol_bytes = line_endings_candidate(gitattr_path, skill_root / eol_asset["source"], seed=seed_project)
@@ -1617,7 +1626,7 @@ def apply_harness(
     if not gitattr_path.is_file() or gitattr_path.read_bytes() != gitattr_final:
         atomic_write_bytes(gitattr_path, gitattr_final)
 
-    # 8. Reconcile .gitignore in ONE atomic write.
+    # Reconcile .gitignore in ONE atomic write.
     gitignore_path = target / ".gitignore"
     if os.path.lexists(gitignore_path) and (_is_symlink_or_reparse(gitignore_path) or not gitignore_path.is_file()):
         raise CoreError(".gitignore: expected a regular non-symlink file")
@@ -1637,7 +1646,7 @@ def apply_harness(
     if not gitignore_path.is_file() or gitignore_path.read_bytes() != gitignore_final:
         atomic_write_bytes(gitignore_path, gitignore_final)
 
-    # 9. Reconcile host hooks in memory (no-op preserves mtime).
+    # Reconcile host hooks in memory (no-op preserves mtime).
     for item in active_assets(manifest, settings, strategies=("merge-json",)):
         dest = _require_safe_ancestors(target, item["target"])
         addition = prepare_hooks(load_json(skill_root / item["source"]), settings.worktree)

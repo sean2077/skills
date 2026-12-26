@@ -169,6 +169,29 @@ class SelectionTests(unittest.TestCase):
         self.report("upgrade", expected=2)
         self.assertEqual(own.read_bytes(), original)
 
+    def test_maintenance_route_is_required_and_project_owned(self):
+        self.report("apply")
+        page = self.write(".agents/README.md", "# Custom help\n")
+        self.report("upgrade")
+        self.assertEqual(page.read_text(), "# Custom help\n")
+        page.unlink()
+        self.assertEqual(self.report("verify", expected=1)["errors"][0]["path"], ".agents/README.md")
+        self.report("upgrade")
+        self.assertTrue(page.is_file())
+
+    def test_hook_interpreter_failure_precedes_any_write(self):
+        from unittest.mock import patch
+        import runpy
+        core = runpy.run_path(str(CORE))
+        target = self.repo / "AGENTS.md"
+        unavailable = dict(id="prerequisite.hook-python", status="fail", path="python", fix="repair PATH")
+        with patch.dict(core["build_plan"].__globals__, {"hook_python_check": lambda: unavailable}):
+            with self.assertRaisesRegex(core["CoreError"], "repair PATH"):
+                core["apply_harness"](self.repo, core["Settings"](True, True, False), core["load_manifest"](), "apply")
+            self.assertFalse(target.exists())
+            core["apply_harness"](self.repo, core["Settings"](False, True, False), core["load_manifest"](), "apply")
+            self.assertTrue(target.exists())
+
     def test_plan_detects_projection_only_changes(self):
         self.report("apply")
         self.write(".agents/skills/foo/SKILL.md", "# foo\n")

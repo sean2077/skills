@@ -133,20 +133,20 @@ check "worktree directory removed after done" test ! -e "$WT"
 check "worktree.py remove cleans PR worktree without merge" test "$?" = 0
 check "pr-wt directory removed" test ! -e "$A/.worktrees/pr-wt"
 
-echo "== 4. CLAUDE.md adoption & light profile =="
+echo "== 4. CLAUDE.md adoption without worktree support =="
 L="$work/adopt-light"
 init_repo "$L"
 printf '# Existing Claude Contract\nKeep this prose.\n' > "$L/CLAUDE.md"
 git -C "$L" add CLAUDE.md && git -C "$L" commit -q -m "add CLAUDE.md"
 ( cd "$L" && bash "$H" apply --no-worktree --no-conventions ) >/dev/null 2>&1
-check "light apply adopting CLAUDE.md exits 0" test "$?" = 0
+check "unguarded apply adopting CLAUDE.md exits 0" test "$?" = 0
 check "AGENTS.md preserves CLAUDE.md prose" grep -qF "Keep this prose." "$L/AGENTS.md"
 check "CLAUDE.md replaced with symlink" test -L "$L/CLAUDE.md"
-check "light omits worktree.py" test ! -e "$L/.agents/tools/worktree.py"
+check "--no-worktree omits worktree.py" test ! -e "$L/.agents/tools/worktree.py"
 check "no-conventions omits .agents/conventions" test ! -e "$L/.agents/conventions"
 # Staging the adopted symlink updates git index mode from 100644 to 120000 before verify.
 git -C "$L" add AGENTS.md CLAUDE.md
-check "light verify passes after staging adopted symlink" bash -c "cd \"$L\" && bash \"$H\" verify >/dev/null"
+check "unguarded verify passes after staging adopted symlink" bash -c "cd \"$L\" && bash \"$H\" verify >/dev/null"
 
 echo "== 5. Subagent extensible schema & import =="
 S="$work/subagent-ext"

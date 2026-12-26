@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# e2e-agent-scaffold-preflight.sh — fail-closed preflight and subagent-import suite for v2.
+# e2e-agent-scaffold-preflight.sh — fail-closed preflight and subagent-import suite.
 #
 # Usage: bash scripts/tests/e2e-agent-scaffold-preflight.sh [-h|--help]
 # Exit 0 = all checks passed, 1 = failure. Needs git, bash, and Python 3.8+.

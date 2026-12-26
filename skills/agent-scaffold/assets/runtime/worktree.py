@@ -571,10 +571,12 @@ def cmd_new(root: Path, common_git: Path, args: Sequence[str]) -> int:
     wt_dir = root / ".worktrees" / name
     if os.path.lexists(wt_dir):
         raise WorktreeError(f"already exists: {wt_dir}")
-    ensure_worktrees_ignored(root, common_git)
+    if run_git(root, "show-ref", "--verify", "-q", f"refs/heads/{branch}", check=False).returncode == 0:
+        raise WorktreeError(f"branch already exists: {branch}")
     result.update(trunk=trunk, sync="local")
     if ns.sync:
         sync_branch(root, trunk)
+    ensure_worktrees_ignored(root, common_git)
     base = run_git(root, "rev-parse", "--verify", f"refs/heads/{trunk}").stdout.strip()
     run_git(root, "worktree", "add", str(wt_dir), "-b", branch, base)
     result.update(path=wt_dir.as_posix(), branch=branch, base=base)
@@ -702,14 +704,14 @@ def cmd_done(root: Path, common_canon: str, args: Sequence[str], caller: str) ->
         remote, destination, upstream = tracked_remote(root, trunk)
         base = run_git(root, "config", "--get", f"branch.{branch}.agentScaffoldBase", check=False).stdout.strip()
         previous = run_git(root, "config", "--get", merge_key, check=False).stdout.strip()
-        if start != upstream and start != previous:
+        if start != upstream and (start != previous or run_git(root, "merge-base", "--is-ancestor", upstream, start, check=False).returncode):
             raise WorktreeError(f"{trunk} has unpublished changes or moved upstream. Review and reconcile separately.")
         if base and run_git(root, "merge-base", "--is-ancestor", base, upstream, check=False).returncode:
             raise WorktreeError("task base includes unpublished commits. Review their delivery separately.")
     if run_git(trunk_dir, "rev-parse", "HEAD").stdout.strip() != start:
         raise WorktreeError("trunk moved during preflight")
     os.chdir(str(trunk_dir))
-    if run_git(trunk_dir, "merge-base", "--is-ancestor", branch, trunk, check=False).returncode == 0:
+    if run_git(trunk_dir, "merge-base", "--is-ancestor", task, start, check=False).returncode == 0:
         log(f"{branch} has zero new commits over {trunk} — skipping merge, just cleaning up")
     else:
         merge_msg = message or f"Merge branch '{branch}'"
@@ -725,6 +727,8 @@ def cmd_done(root: Path, common_canon: str, args: Sequence[str], caller: str) ->
             raise WorktreeError("unexpected merge parents. Inspect trunk before pushing")
         run_git(root, "config", merge_key, merged)
     if push:
+        if run_git(Path(wt), "rev-parse", "HEAD").stdout.strip() != task:
+            raise WorktreeError("task moved after merge. Review the new commits before pushing")
         if upstream != merged:
             res = run_git(trunk_dir, "push", "--", remote, f"{merged}:{destination}", check=False)
             if res.returncode:
@@ -739,7 +743,7 @@ def cmd_done(root: Path, common_canon: str, args: Sequence[str], caller: str) ->
     if not keep_branch:
         del_res = run_git(trunk_dir, "branch", "-d", branch, check=False)
         if del_res.returncode != 0:
-            log(f"WARN: branch {branch} not fully merged into {trunk} - kept; delete: git branch -D {branch}")
+            log(f"WARN: branch {branch} retained. Inspect its merge state before deletion.")
     run_git(root, "worktree", "prune")
     log(f"done. worktree registration and directory removed: {wt}")
     return 0
