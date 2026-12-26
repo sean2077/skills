@@ -1,23 +1,26 @@
 ---
 name: agent-messaging
-description: "Message existing Claude Code, Codex CLI/Desktop or Google Antigravity (agy) sessions locally or over SSH when built-in messaging cannot reach the target. Covers CC inbox, Codex steer/queue/start/interrupt, agy native submission, pane routing and guarded WezTerm fallback; no SDK/cloud API."
+description: "Send to an existing Claude Code, Codex CLI/Desktop or agy session locally or over SSH when native peer messaging cannot reach it. Use agent-executors to open a visible worker."
 ---
 
 # Agent messaging
 
-Prefer your host's built-in messaging when verified for that target. Otherwise pick the narrowest route below; message text, replies, and workflow stay caller-owned.
+Prefer built-in messaging when it reaches the intended peer with the requested effect. Target a distinct session. Never send back to an inherited parent identity by mistake.
 
-For local WezTerm panes, start with [`send-pane.mjs`](references/wezterm.md#unified-pane-router) (`--list`, `--check`, `--pane`/`--name`/`--session`; opt-in `--fallback-terminal` only after a pre-submission failure). Token savers and callbacks: `--from-transcript`, `--auto-file-pointer` / `--file-pointer <path>`, `--arm-reply-self` / `--arm-reply-to <pane>`, and `--quiet`. When `agy` messages Codex Desktop, prefer `steer-codex.mjs --auto` (or `--queue` on Windows private-stdio Desktop) with `--arm-reply-self --auto-file-pointer --verify-pickup -q` — do not ask Codex to also run `send-pane.mjs` at turn end (`Stop` hook delivers automatically, and explicit replies auto-disarm matching callbacks).
+Run from this skill directory. For a known local pane, send directly. Use `--name` or `--session` instead of `--pane` when known. Use `--list` only for discovery.
 
-| Receiver | Route | Effect | Reference |
-|---|---|---|---|
-| Local pane / WezTerm | `send-pane.mjs` / `send-wezterm.mjs` | In-process native routing via registry; guarded terminal fallback. | [WezTerm & routing](references/wezterm.md) |
-| Claude Code | Native inbox socket / pipe | Submit to running CC process. | [Claude Code](references/claude-code.md) |
-| Antigravity (`agy`) | `agentapi send-message` / `GetConversation` | 1-hop send; `--check` or `--require-idle` probes state. | [Antigravity](references/antigravity.md) |
-| Codex (live / auto) | `steer-codex.mjs --auto` | Start idle or steer busy turn; queue fallback when live fails. | [Codex steer/auto](references/codex-steer.md) |
-| Codex (defer / stop) | `codex queue` / `turn/interrupt` | Explicit queue or cancel active turn. | [Queue](references/codex-queue.md) · [App Server](references/codex.md) |
-| Remote host (SSH) | Native route over `ssh -T` | Run chosen route on receiver's host. | [SSH](references/ssh.md) |
+```bash
+printf '%s' 'Tests passed.' | node scripts/send-pane.mjs --pane 12 -
+node scripts/send-pane.mjs --name reviewer --delegate brief.md
+```
 
-- Target a distinct live session/pane/thread, never your own or inherited parent identity; no SDK, Channel, cloud API, or Pairroom.
-- Verify `unconfirmed` in the target before resending; never auto-retry, fall back after `unconfirmed`, or auto-resume unloaded sessions.
-- Read only the chosen route (plus [SSH](references/ssh.md) cross-device). Run scripts without reading code unless editing; see [sources](references/sources.md) for protocol verification.
+For Codex set the receiver's `TARGET_THREAD_ID` and absolute `TARGET_CODEX_HOME`. Use `--auto` for live delivery with pre-submission queue fallback, or `--queue` for deferred delivery and Windows private-stdio Desktop.
+
+```bash
+node scripts/steer-codex.mjs --auto --delegate brief.md
+```
+
+- Omit `--delegate` for a notification. Delegation requests one Stop-hook reply and spills long local messages to a file. Share pointers only across a shared filesystem. Use `--keep-callback` for progress.
+- Submission, queueing and callback registration do not establish consumption or completion. Add `--verify-pickup` only for required queue confirmation. Never retry or fall back after `unconfirmed`. Inspect the receiver first.
+
+[Pane routing and terminal recovery](references/wezterm.md) · [Claude inbox](references/claude-code.md) · [agy](references/antigravity.md) · [Codex delivery](references/codex-steer.md) · [Queue](references/codex-queue.md) · [Interrupt](references/codex.md) · [SSH](references/ssh.md) · [Protocol evidence](references/sources.md)

@@ -853,7 +853,7 @@ class CodexSteerTests(unittest.TestCase):
         env.pop("AGENT_PANES_DISABLE_SELF_REGISTER", None)
         with WebSocketFixture("accept") as fixture:
             res = self.run_sender(
-                fixture, "--auto", "--arm-reply-self", "--result-file", str(result_file), env=env,
+                fixture, "--auto", "--delegate", "--result-file", str(result_file), env=env,
             )
             payload = self.assert_status(res, "accepted", 0)
             self.assertTrue(payload.get("callback_armed"))

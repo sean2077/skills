@@ -1,8 +1,11 @@
 import { spawn } from "node:child_process";
-import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { readFileSync, realpathSync, statSync, unlinkSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
+import { armAgentCallback, instanceKeyFromSocket, listRegisteredPanes, resolveSelfPane, resolveWeztermBinary } from "./pane-registry.mjs";
+import { classifyScreenTail, sendWeztermText, stripAnsi } from "./send-wezterm.mjs";
+import { DEFAULT_SPILL_BYTES, spillMessage } from "./message-body.mjs";
 
 const VALID_HARNESSES = new Set(["claude", "agy"]);
 const VALID_PERMISSION_MODES = new Set(["yolo", "default", "acceptEdits", "plan"]);
@@ -39,7 +42,7 @@ const usage = [
   "         [--effort <level>] [--model <id>] [--permission-mode yolo|default|acceptEdits|plan]",
   "         [--name <session_name>] [--planner-pane <id>] [--planner-socket <sock>]",
   '         [--task "<brief>" | --task-file <abs_path> | -]',
-  "         [--reply-to-self | --reply-to-pane <id>] [--result-file <abs_path>]",
+  "         [--reply-to-self | --reply-to-pane <id> | --no-reply] [--result-file <abs_path>]",
   "         [--ready-timeout-ms <ms, default 15000>] [--keep-shell] [--quiet|-q]",
   "         [-- <program> [arg...]]",
   "The default Claude launch uses local settings. After --, give the executor command and its leading",
@@ -47,47 +50,6 @@ const usage = [
   "Spawns an interactive executor tab in the planner's WezTerm window, verifies placement & TUI readiness,",
   "optionally arms a one-shot callback and delivers the first task, returning 1 compact status line.",
 ].join("\n");
-
-function resolveMessagingScriptsDir(env = process.env, homeDir = os.homedir()) {
-  const candidates = [];
-  if (typeof env?.MESSAGING_SKILL_DIR === "string" && env.MESSAGING_SKILL_DIR.trim()) {
-    candidates.push(path.join(env.MESSAGING_SKILL_DIR.trim(), "scripts"));
-  }
-  candidates.push(fileURLToPath(new URL("../../agent-messaging/scripts", import.meta.url)));
-  candidates.push(path.join(homeDir, ".agents", "skills", "agent-messaging", "scripts"));
-  candidates.push(path.join(homeDir, ".claude", "skills", "agent-messaging", "scripts"));
-  candidates.push(path.join(homeDir, ".gemini", "skills", "agent-messaging", "scripts"));
-  candidates.push(path.join(homeDir, ".codex", "skills", "agent-messaging", "scripts"));
-
-  for (const dir of candidates) {
-    if (existsSync(path.join(dir, "pane-registry.mjs")) && existsSync(path.join(dir, "send-wezterm.mjs"))) {
-      return path.resolve(dir);
-    }
-  }
-  throw new Error(
-    "Cannot locate agent-messaging scripts (pane-registry.mjs / send-wezterm.mjs); set MESSAGING_SKILL_DIR",
-  );
-}
-
-let cachedHelpers = null;
-async function loadMessagingHelpers(env = process.env, homeDir = os.homedir()) {
-  if (cachedHelpers) return cachedHelpers;
-  const scriptsDir = resolveMessagingScriptsDir(env, homeDir);
-  const skillsRoot = path.resolve(scriptsDir, "..");
-  const registryMod = await import(pathToFileURL(path.join(scriptsDir, "pane-registry.mjs")).href);
-  const weztermMod = await import(pathToFileURL(path.join(scriptsDir, "send-wezterm.mjs")).href);
-  cachedHelpers = {
-    skillsRoot,
-    armAgentCallback: registryMod.armAgentCallback,
-    instanceKeyFromSocket: registryMod.instanceKeyFromSocket,
-    resolveSelfPane: registryMod.resolveSelfPane,
-    resolveWeztermBinary: registryMod.resolveWeztermBinary,
-    classifyScreenTail: weztermMod.classifyScreenTail,
-    sendWeztermText: weztermMod.sendWeztermText,
-    stripAnsi: weztermMod.stripAnsi,
-  };
-  return cachedHelpers;
-}
 
 function psQuote(value) {
   // PowerShell also accepts typographic single quotes as string delimiters.
@@ -259,6 +221,7 @@ export function parseArgs(argv) {
   let taskFile = null;
   let taskFromStdin = false;
   let replyToSelf = false;
+  let noReply = false;
   let replyToPane = null;
   let resultFile = null;
   let readyTimeoutMs = 15000;
@@ -289,6 +252,8 @@ export function parseArgs(argv) {
       help = true;
     } else if (arg === "-") {
       taskFromStdin = true;
+    } else if (arg === "--no-reply") {
+      noReply = true;
     } else if (arg === "--reply-to-self") {
       replyToSelf = true;
     } else if (arg === "--keep-shell") {
@@ -396,6 +361,7 @@ export function parseArgs(argv) {
     taskFile,
     taskFromStdin,
     replyToSelf,
+    noReply,
     replyToPane,
     resultFile,
     readyTimeoutMs,
@@ -556,10 +522,10 @@ async function runCli() {
       opts,
     };
   }
-  if (opts.replyToSelf && opts.replyToPane !== null) {
+  if ([opts.replyToSelf, opts.noReply, opts.replyToPane !== null].filter(Boolean).length > 1) {
     return {
       exitCode: 1,
-      payload: { status: "error", message: "Specify at most one of --reply-to-self or --reply-to-pane" },
+      payload: { status: "error", message: "Choose one reply mode" },
       opts,
     };
   }
@@ -627,18 +593,7 @@ async function runCli() {
     initialTaskText = opts.task;
   }
 
-  let helpers;
-  try {
-    helpers = await loadMessagingHelpers(process.env, os.homedir());
-  } catch (err) {
-    return {
-      exitCode: 1,
-      payload: { status: "error", message: err?.message || "Failed to load agent-messaging helpers" },
-      opts,
-    };
-  }
-
-  const binary = helpers.resolveWeztermBinary(process.env, process.platform, os.homedir());
+  const binary = resolveWeztermBinary(process.env, process.platform, os.homedir());
   if (/\.(cmd|bat)$/i.test(binary)) {
     return {
       exitCode: 1,
@@ -648,21 +603,23 @@ async function runCli() {
   }
 
   // Step 1: Resolve planner (socket, pane_id) without /proc.
-  const self = helpers.resolveSelfPane(process.env, { platform: process.platform });
-  const plannerSocket = opts.plannerSocket || process.env.WEZTERM_UNIX_SOCKET || self?.wezterm_socket || null;
+  const self = resolveSelfPane(process.env, { platform: process.platform });
+  const desktopThread = !process.env.CLAUDE_CODE_SESSION_ID && !process.env.ANTIGRAVITY_CONVERSATION_ID
+    ? process.env.CODEX_THREAD_ID?.trim() : null;
   const plannerPane = opts.plannerPane || process.env.WEZTERM_PANE || self?.pane_id || null;
-  if (!plannerSocket || !plannerPane || !/^\d+$/.test(String(plannerPane))) {
-    return {
-      exitCode: 1,
-      payload: {
-        status: "error",
-        message: "Cannot resolve planner WezTerm socket and pane ID; pass --planner-socket and --planner-pane",
-      },
-      opts,
-    };
+  let plannerSocket = opts.plannerSocket || process.env.WEZTERM_UNIX_SOCKET || self?.wezterm_socket || null;
+  if (!plannerSocket && desktopThread) {
+    const sockets = new Set(listRegisteredPanes().map(r => r.wezterm_socket).filter(Boolean));
+    if (sockets.size === 1) plannerSocket = [...sockets][0];
   }
-  const plannerPaneStr = String(plannerPane);
-  const replyPane = opts.replyToSelf ? plannerPaneStr : opts.replyToPane;
+  if (!plannerSocket || (!plannerPane && !desktopThread) || (plannerPane && !/^\d+$/.test(String(plannerPane)))) {
+    return { exitCode: 1, payload: { status: "planner_not_found", message: "Specify the WezTerm instance and anchor with --planner-socket and --planner-pane" }, opts };
+  }
+  let plannerPaneStr = plannerPane ? String(plannerPane) : null;
+  // A Desktop anchor selects the window only. Never address a reply to a guessed pane.
+  const replySelf = opts.replyToSelf || (taskModes === 1 && !opts.noReply && opts.replyToPane === null);
+  const desktopReply = replySelf && desktopThread && !process.env.WEZTERM_PANE && !self?.pane_id;
+  const replyPane = replySelf && !desktopReply ? plannerPaneStr : opts.replyToPane;
 
   if (resolvedTaskFile !== null) {
     const parts = [
@@ -672,7 +629,7 @@ async function runCli() {
       parts.push(`Write final evidence to ${resolvedResultFile}.`);
     }
     if (replyPane) {
-      parts.push(`Report material progress and final evidence to pane ${replyPane}.`);
+      parts.push(`Return the result once via the automatic callback to pane ${replyPane}.`);
     }
     initialTaskText = parts.join(" ");
   }
@@ -693,6 +650,14 @@ async function runCli() {
     const beforeList = await listWeztermPanes(binary, wezEnv, signalController);
     if (!beforeList.ok) {
       return { exitCode: 1, payload: { status: "error", message: beforeList.error }, opts };
+    }
+    if (plannerPaneStr === null) {
+      const windows = new Set(beforeList.panes.map(p => p?.window_id));
+      const anchor = beforeList.panes[0];
+      if (windows.size !== 1 || anchor?.window_id == null || !/^\d+$/.test(String(anchor?.pane_id))) {
+        return { exitCode: 1, payload: { status: "ambiguous_window", message: "Choose a WezTerm window with --planner-pane" }, opts };
+      }
+      plannerPaneStr = String(anchor.pane_id);
     }
     const plannerInfo = beforeList.panes.find(p => p && String(p.pane_id) === plannerPaneStr);
     if (!plannerInfo || plannerInfo.window_id === undefined || plannerInfo.window_id === null) {
@@ -730,6 +695,14 @@ async function runCli() {
         payload: { status: "error", message: err?.message || "Invalid launch arguments" },
         opts,
       };
+    }
+
+    if (initialTaskText !== null && !resolvedTaskFile && Buffer.byteLength(initialTaskText, "utf8") > DEFAULT_SPILL_BYTES) {
+      try {
+        initialTaskText = spillMessage(path.join(os.homedir(), "tmp", "handoff", "auto"), initialTaskText).content;
+      } catch {
+        return { exitCode: 1, payload: { status: "not_sent", message: "Cannot store the task locally. Supply --task-file." }, opts };
+      }
     }
 
     // Step 3: Spawn executor tab in the same window.
@@ -824,8 +797,8 @@ async function runCli() {
       });
       if (textRes.launched && !textRes.error && !textRes.timedOut && textRes.code === 0) {
         const screen = classifyStartupScreen(textRes.stdout, {
-          classifyScreenTail: helpers.classifyScreenTail,
-          stripAnsi: helpers.stripAnsi,
+          classifyScreenTail: classifyScreenTail,
+          stripAnsi: stripAnsi,
         });
         if (screen.state === "transcript_saving_off") {
           await killWeztermPane(binary, wezEnv, executorPane);
@@ -891,17 +864,21 @@ async function runCli() {
     }
 
     // Step 7: Arm pane-keyed one-shot callback if requested.
-    let callbackArmed = false;
-    if (replyPane) {
-      const instanceKey = helpers.instanceKeyFromSocket(plannerSocket, process.platform);
+    let callback = null;
+    if (replyPane || desktopReply) {
+      const instanceKey = instanceKeyFromSocket(plannerSocket, process.platform);
       const senderLabel = opts.name
         ? `${opts.name} (pane ${executorPane})`
         : `${opts.title} (pane ${executorPane})`;
       try {
-        helpers.armAgentCallback({
+        callback = armAgentCallback({
           instanceKey,
           paneId: executorPane,
-          target: {
+          target: desktopReply ? {
+            codex_thread: desktopThread,
+            codex_home: process.env.CODEX_HOME || path.join(os.homedir(), ".codex"),
+            codex_sqlite_home: process.env.CODEX_SQLITE_HOME || "",
+          } : {
             pane: String(replyPane),
             socket: plannerSocket,
             session: "",
@@ -910,12 +887,10 @@ async function runCli() {
           senderLabel,
           resultFile: resolvedResultFile,
           fallbackTerminal: false,
-          skillsDir: helpers.skillsRoot,
           env: process.env,
           platform: process.platform,
           homeDir: os.homedir(),
         });
-        callbackArmed = true;
       } catch (err) {
         return {
           exitCode: 1,
@@ -926,8 +901,8 @@ async function runCli() {
             window_id: plannerWindowId,
             harness: opts.harness,
             title: opts.title,
-            delivered: false,
-            callback_armed: false,
+            delivery: "not_sent",
+            callback: "failed",
             startup_ms: startupMs,
             message: `Executor started but callback arming failed: ${err?.message || "unknown error"}`,
           },
@@ -937,9 +912,8 @@ async function runCli() {
     }
 
     // Step 8: Deliver first task in-process via sendWeztermText (skipProcessCheck ONLY for this freshly spawned pane).
-    let delivered = false;
     if (initialTaskText !== null) {
-      const sendRes = await helpers.sendWeztermText({
+      const sendRes = await sendWeztermText({
         paneId: executorPane,
         socket: plannerSocket,
         content: initialTaskText,
@@ -951,25 +925,34 @@ async function runCli() {
         signalController,
       });
       if (sendRes.exitCode !== 0) {
+        const uncertain = sendRes.exitCode === 2 || sendRes.payload?.status === "unconfirmed";
+        if (!uncertain && callback) {
+          try {
+            if (readFileSync(callback.path, "utf8").trim() === JSON.stringify(callback.payload)) {
+              unlinkSync(callback.path);
+            }
+            callback = null;
+          } catch {
+            // Surface a possible pending registration in the result.
+          }
+        }
         return {
           exitCode: sendRes.exitCode,
           payload: {
             status: "delivery_failed",
-            delivery_status: sendRes.payload?.status ?? null,
+            delivery: uncertain ? "unconfirmed" : "not_sent",
             pane_id: executorPane,
             tab_id: execTabId,
             window_id: plannerWindowId,
             harness: opts.harness,
             title: opts.title,
-            delivered: false,
-            callback_armed: callbackArmed,
+            callback: callback ? "armed" : "none",
             startup_ms: startupMs,
             message: sendRes.payload?.message || "Initial task delivery failed",
           },
           opts,
         };
       }
-      delivered = true;
     }
 
     // Step 9: Compact single-line result.
@@ -982,8 +965,8 @@ async function runCli() {
         window_id: plannerWindowId,
         harness: opts.harness,
         title: opts.title,
-        delivered,
-        callback_armed: callbackArmed,
+        delivery: initialTaskText === null ? "none" : "submitted",
+        callback: callback ? "armed" : "none",
         startup_ms: startupMs,
       },
       opts,
@@ -1008,7 +991,7 @@ if (isMainModule()) {
   if (payload !== null) {
     if (exitCode === 0 && opts?.quiet) {
       console.log(
-        `ok pane=${payload.pane_id} tab=${payload.tab_id ?? "-"} window=${payload.window_id} harness=${payload.harness} delivered=${payload.delivered} callback=${payload.callback_armed} startup_ms=${payload.startup_ms}`,
+        `ok pane=${payload.pane_id} tab=${payload.tab_id ?? "-"} window=${payload.window_id} harness=${payload.harness} delivery=${payload.delivery} callback=${payload.callback} startup_ms=${payload.startup_ms}`,
       );
     } else if (exitCode === 0) {
       console.log(JSON.stringify(payload));

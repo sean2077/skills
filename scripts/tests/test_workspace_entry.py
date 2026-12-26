@@ -114,12 +114,10 @@ class WorkspaceEntryTests(unittest.TestCase):
                     result = self.patch_hook(src, dst, envelope=envelope)
                     self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
 
-    def test_rename_to_authority_document_reaches_budget_check(self):
-        self.write(self.external / "AGENTS.md", "# Contract\nline two\nline three\n")
+    def test_retired_budget_dispatch_is_rejected(self):
         result = self.patch_hook("notes.md", "AGENTS.md", mode="budget")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("AGENTS.md", result.stdout)
-        self.assertIn("budget", result.stdout)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
 
     def test_primary_entry_can_target_internal_and_external_worktrees(self):
         for task in (self.internal, self.external):

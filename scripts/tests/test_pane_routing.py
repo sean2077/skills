@@ -1322,7 +1322,7 @@ class SendPaneRouterTests(unittest.TestCase):
         codex_env.pop("WEZTERM_UNIX_SOCKET", None)
         codex_env.pop("ANTIGRAVITY_CONVERSATION_ID", None)
         codex_env.pop("CLAUDE_CODE_SESSION_ID", None)
-        res = self.run_router("--session", "conv-recv-42", "--arm-reply-self", env=codex_env)
+        res = self.run_router("--session", "conv-recv-42", "--delegate", env=codex_env)
         self.assertEqual(0, res.returncode, res.stderr)
         self.assertTrue(json.loads(res.stdout).get("callback_armed"))
         cb = json.loads((self.panes_dir / "_callbacks" / "session__conv-recv-42.json").read_text(encoding="utf-8"))

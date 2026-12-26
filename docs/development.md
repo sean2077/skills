@@ -10,7 +10,7 @@ Consumer scaffold/runtime code targets Python 3.8+, but the dedicated CI floor j
 
 ## Worktree flow
 
-Honor the user's session entry and resolve the task checkout, revision, authority chain, and lifecycle owner. Reuse an assigned linked worktree. The [managed rule](../AGENTS.md#worktree-per-change-hard-rule) prohibits primary-worktree edits, including docs, not primary-checkout planning.
+Honor the user's session entry and resolve the task checkout, revision, authority chain, and lifecycle owner. Reuse an assigned linked worktree. The [managed rule](../AGENTS.md#agent-harness) prohibits primary-worktree edits, including docs, not primary-checkout planning.
 
 ```bash
 task="/absolute/path/to/task-checkout"
@@ -20,7 +20,7 @@ git -C "$task" rev-parse HEAD
 # Run subsequent checks with cwd set to "$task".
 ```
 
-Only when no checkout is assigned and scaffold owns creation, run `python .agents/tools/worktree.py new <name>` from the primary checkout. Verify the intended remote base: the helper's local trunk is not proof of latest main. A shell `cd` does not reload host guidance or permissions. Pass peers the absolute checkout and reviewed revision; see [harness architecture](../skills/agent-scaffold/references/harness-architecture.md).
+Only when no checkout is assigned and scaffold owns creation, run `python .agents/tools/worktree.py new <name>` from the primary checkout. Use `--sync` for an explicit upstream check and safe fast-forward. Plain creation uses the local trunk. A shell `cd` does not reload host guidance or permissions. Pass peers the absolute checkout and reviewed revision; see [harness architecture](../skills/agent-scaffold/references/harness-architecture.md).
 
 For a PR/MR, publish the task branch and verify the actual change request; use `python .agents/tools/worktree.py remove --dir <absolute-wt>` to clean up PR/MR-merged or discarded worktrees without local merge. Do not use `done` as an implicit merge or cleanup: `done --dir <absolute-wt>` merges, pushes, and removes a scaffold-owned worktree only with explicit authorization. External owners retain lifecycle control. Release the owning process's directory handle before removal; a child `cd` cannot release its Windows handle. For cleanup-pending status after Git unregisters the target, follow [Windows locked-directory worktree cleanup](../skills/agent-scaffold/references/platform-support.md#windows-locked-directory-worktree-cleanup).
 
@@ -71,7 +71,7 @@ Use temporary real Git repositories, the actual installer, and real symlinks for
 | Question | Owning evidence |
 |---|---|
 | Does installation preserve existing layouts, project prose, staged/dirty state, and read-only modes? | `scripts/tests/test_project_conventions.py`, core/workspace tests, and E2E |
-| Are feature switches (`profile`, `conventions`, `release`), one-shot v1→v2 migration, retired-file cleanup, and corrupt legacy records handled correctly? | `scripts/tests/test_guidance_selection.py` and real installation tests |
+| Are feature switches (`worktree`, `conventions`, `release`), unsupported inputs, retired-file cleanup and user-owned assets handled correctly? | `scripts/tests/test_guidance_selection.py` and real installation tests |
 | Are enabled convention guides installed, routed from the managed block, and byte-checked by verify? | `scripts/tests/test_guidance_selection.py` and `scripts/tests/test_agent_scaffold_core.py` |
 | Does an Agent without the skill find and follow an installed guide during ordinary work? | The `plan-retirement` and `timeout-docs` [task pairs](../evals/tasks/README.md#installed-guide-pairs); their reference actions test the oracle, not live behavior |
 | Is project guidance usable and linked without reviving retired templates? | [Task outcome fixtures](../evals/tasks/README.md); bounded artifact/reader-route oracles |
@@ -103,7 +103,7 @@ Edit the [canonical source](architecture.md#source-and-generated-ownership), the
 python scripts/generate_p0_runtimes.py
 ```
 
-Rerun the affected `--check` and behavior tests. Refresh scaffold-owned runtime/contract through the catalog skill's `upgrade`, then `verify`. Project skills use `python .agents/tools/relink-skills.py`; project subagents use `python .agents/tools/generate-subagents.py` and its `--check`. Commit sources and projections together; do not patch generated files to hide drift.
+Rerun the affected `--check` and behavior tests. Refresh scaffold-owned runtime and contract through `upgrade` with its built-in verification. Regenerate bundled executor transports with `python scripts/generate_executor_runtime.py` and verify with `--check`. Project skills use `python .agents/tools/relink-skills.py`; project subagents use `python .agents/tools/generate-subagents.py` and its `--check`. Commit sources and projections together; do not patch generated files to hide drift.
 
 ## Installer checks
 
@@ -124,7 +124,7 @@ Completion means a verified GitHub Release created by [release CI](../.github/wo
 Local analysis is read-only:
 
 ```bash
-python .agents/tools/release/release-plan.py --repo . --release-branch main --json
+python .agents/tools/release/release-plan.py --repo . --release-branch main
 ```
 
 Schema 2 status `analyzed` means local supported-format analysis, not branch-policy compliance, publishability, or authorization. Derive `--release-branch` from explicit policy and resolve attention before mutation.

@@ -9,6 +9,7 @@ or empty — never falls back to generated notes.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import stat
@@ -128,6 +129,8 @@ def write_notes(changelog: Path, exact_tag: str, output: Path) -> None:
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--human", action="store_true")
+    parser.add_argument("--verbose", action="store_true")
     parser.add_argument("--changelog", required=True, type=Path, help="committed changelog path")
     parser.add_argument("--tag", required=True, help="complete repository tag, matched exactly")
     parser.add_argument("--output", required=True, type=Path, help="release-notes output path")
@@ -146,9 +149,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     try:
         write_notes(args.changelog, args.tag, args.output)
     except ExtractionError as error:
-        print(f"error: {error}", file=sys.stderr)
+        print(f"error: {error}" if args.human else json.dumps({"ok": False, "error": str(error)}), file=sys.stderr)
         return 1
-    print(f"release notes: {args.output}")
+    result = {"ok": True, "tag": args.tag, "output": str(args.output)}
+    if args.verbose:
+        result["source"] = str(args.changelog)
+    print(f"release notes: {args.output}" if args.human else json.dumps(result, separators=(",", ":")))
     return 0
 
 

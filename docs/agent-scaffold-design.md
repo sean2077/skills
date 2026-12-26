@@ -1,6 +1,6 @@
 # Agent Scaffold design specification
 
-**Status — Target design, implementation pending.** This specification describes a breaking redesign of `agent-scaffold`. [Architecture](architecture.md#project-convention-ownership), the [catalog skill](../skills/agent-scaffold/SKILL.md) and its tests describe the current implementation. The comparison baseline is `181b4bfc49040b212ecd6807d3b9a28e4d996ebb`. All examples below describe the target interface.
+**Status — Implemented.** [Architecture](architecture.md#project-convention-ownership), the [catalog skill](../skills/agent-scaffold/SKILL.md) and its tests own the current behavior. This record preserves the design decisions and pre-implementation comparison. The comparison baseline is `181b4bfc49040b212ecd6807d3b9a28e4d996ebb`. Examples illustrate design intent. Use the command help for the exact output.
 
 A developer should be able to fix a bug, test it and deliver it without opening a generic guide. A new Agent must be able to maintain the installed project even if the catalog skill is unavailable. Preserve the project's own knowledge, the boundaries that protect work and the tools that perform repeatable operations. Rely on the model and host for general engineering judgment.
 
@@ -211,5 +211,3 @@ Aim for 150–200 characters in the discovery description, about 2,000 in `SKILL
 | Use a new project, an existing mixed-EOL project and a project with release CI | Respect exceptions and the index. Verify managed LF. Extract exact notes without publishing. Test failure paths separately. |
 
 Use the [development checks](development.md#select-checks-by-changed-surface) and existing [task fixtures](../evals/tasks/README.md). Compare matched runs of a bug fix through delivery, a domain rename, CLI design, historical-document maintenance and an upgrade with a host-only agent. Record correctness, unintended edits, generic reads, tool calls, output size, elapsed time and observed token use. Record model, host, revision, permissions and cache conditions. Keep unknown usage unknown. Test installation, wiring and live behavior separately. Do not add a new evaluation system or prose-length gate.
-
-When implemented, move operating instructions to their owning sources, mark this decision implemented or superseded, and link the current owners. Retain the rationale and dated measurements.

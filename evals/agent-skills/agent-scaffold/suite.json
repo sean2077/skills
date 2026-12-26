@@ -369,9 +369,9 @@
       }
     },
     {
-      "id": "positive-v1-migration",
+      "id": "positive-replace-old-harness",
       "kind": "positive",
-      "prompt": "Upgrade our older v1 agent-scaffold installation to v2 in one shot. Preserve our existing project prose, user hooks, and release selection while cleaning up retired v1 runtime scripts.",
+      "prompt": "Review our old scaffold for a clean replacement. Check for locally edited managed files, preserve project prose and user hooks, and flag any conflicting changes before writing.",
       "metadata": {
         "expected_behavior": {
           "baseline": {
@@ -409,7 +409,7 @@
     {
       "id": "positive-recorded-no-conventions",
       "kind": "positive",
-      "prompt": "Update the scaffold. AGENTS.md records profile=light conventions=off release=off. Preserve that choice without adding convention guides or worktree tooling.",
+      "prompt": "Update the scaffold. AGENTS.md records worktree=off conventions=off release=off. Preserve that choice without adding convention guides or worktree tooling.",
       "metadata": {
         "expected_behavior": {
           "baseline": {

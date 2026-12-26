@@ -76,7 +76,7 @@ class ScaffoldDistributionTests(unittest.TestCase):
         env = os.environ.copy()
         env.pop("PYTHONDONTWRITEBYTECODE", None)
         for cmd in (
-            [sys.executable, str(self.skill / "scripts/harness-core.py"), "plan", "--repo", str(repo), "--json"],
+            [sys.executable, str(self.skill / "scripts/harness-core.py"), "plan", "--repo", str(repo)],
             [sys.executable, str(self.skill / "scripts/import-subagents.py"), "--repo", str(repo), "--preflight"],
         ):
             with self.subTest(cmd=cmd[1]):

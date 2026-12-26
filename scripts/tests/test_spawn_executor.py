@@ -13,7 +13,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 SPAWNER = ROOT / "skills/agent-executors/scripts/spawn-executor.mjs"
-MESSAGING_DIR = ROOT / "skills/agent-messaging"
+EXECUTOR_DIR = SPAWNER.parent.parent
 NODE = shutil.which("node")
 if NODE is None:
     raise RuntimeError("Node.js is required to test spawn-executor.mjs")
@@ -118,6 +118,7 @@ if (sub === "get-text") {
 }
 
 if (sub === "send-text") {
+  if (state.fail_send) process.exit(1);
   if (args.includes("--no-paste")) {
     const seq = state.screens || [];
     const last = seq.length > 0 ? seq[seq.length - 1] : "";
@@ -155,7 +156,7 @@ class SpawnExecutorTests(unittest.TestCase):
         self.env = os.environ.copy()
         for key in list(self.env):
             if key.startswith((
-                "WEZTERM_", "CLAUDE_CODE_", "ANTIGRAVITY_", "TARGET_",
+                "WEZTERM_", "CLAUDE_CODE_", "ANTIGRAVITY_", "TARGET_", "CODEX_",
                 "FIXTURE_", "AGENT_PANES_", "SPAWN_",
             )):
                 del self.env[key]
@@ -263,8 +264,8 @@ class SpawnExecutorTests(unittest.TestCase):
         self.assertEqual("0", data["window_id"])
         self.assertEqual("claude", data["harness"])
         self.assertEqual("T1 perf-opt", data["title"])
-        self.assertTrue(data["delivered"])
-        self.assertTrue(data["callback_armed"])
+        self.assertEqual(data["delivery"], "submitted")
+        self.assertEqual(data["callback"], "armed")
         self.assertIsInstance(data["startup_ms"], int)
 
         calls = self.calls()
@@ -306,7 +307,7 @@ class SpawnExecutorTests(unittest.TestCase):
         self.assertEqual("exec-t1 (pane 7)", cb["sender_label"])
         self.assertEqual(str(result_file), cb["result_file"])
         self.assertFalse(cb["fallback_terminal"])
-        self.assertEqual(str(MESSAGING_DIR.resolve()), cb["skills_dir"])
+        self.assertEqual(str(EXECUTOR_DIR.resolve()), cb["skills_dir"])
         self.assertIsInstance(cb["armed_at"], int)
         if os.name != "nt":
             self.assertEqual(0o600, cb_path.stat().st_mode & 0o777)
@@ -326,10 +327,48 @@ class SpawnExecutorTests(unittest.TestCase):
         self.assertEqual(0, res.returncode, res.stderr)
         self.assertEqual("", res.stderr)
         line = res.stdout.strip()
-        self.assertTrue(line.startswith("ok pane=7 tab=4 window=0 harness=agy delivered=true callback=true startup_ms="), line)
+        self.assertTrue(line.startswith("ok pane=7 tab=4 window=0 harness=agy delivery=submitted callback=armed startup_ms="), line)
 
         send_calls = [c for c in self.calls() if c["argv"][2] == "send-text"]
         self.assertEqual("Check repository health and report.", send_calls[0]["stdin"])
+
+    def test_desktop_reply_uses_thread_not_anchor_pane(self):
+        env = dict(self.env, CODEX_THREAD_ID="desktop-fixture", CODEX_HOME=str(self.work))
+        cp = self.run_spawner("--cwd", self.checkout, "--title", "Desktop",
+                              "--planner-socket", self.socket, "--task", "Verify", env=env)
+        self.assertEqual(cp.returncode, 0, cp.stderr)
+        cb = self.panes_dir / "_callbacks" / f"pane__{self.instance_key}__7.json"
+        target = json.loads(cb.read_text())["target"]
+        self.assertEqual(target["codex_thread"], "desktop-fixture")
+        self.assertEqual(target["pane"], "")
+        self.assertEqual(json.loads(cp.stdout)["callback"], "armed")
+
+    def test_desktop_does_not_guess_window(self):
+        self.write_state(panes=[{"window_id": 0, "pane_id": 2}, {"window_id": 1, "pane_id": 8}])
+        cp = self.run_spawner("--cwd", self.checkout, "--title", "Desktop", "--planner-socket", self.socket,
+                               "--task", "Must not run", env=dict(self.env, CODEX_THREAD_ID="desktop-fixture"))
+        self.assertEqual(json.loads(cp.stderr)["status"], "ambiguous_window")
+        self.assertFalse(any(c["argv"][2] == "spawn" for c in self.calls()))
+
+    def test_uncertain_delivery_does_not_retry_or_claim_failure_to_submit(self):
+        self.write_state(fail_send=True)
+        cp = self.run_spawner("--cwd", self.checkout, "--title", "Uncertain", "--planner-socket",
+                              self.socket, "--planner-pane", "2", "--task", "Verify")
+        self.assertEqual(cp.returncode, 2, cp.stderr)
+        data = json.loads(cp.stderr)
+        self.assertEqual((data["delivery"], data["callback"]), ("unconfirmed", "armed"))
+        self.assertNotIn("delivered", data)
+        self.assertEqual(len([c for c in self.calls() if c["argv"][2] == "send-text"]), 1)
+
+    def test_installed_alone_needs_no_sibling_or_global_messaging(self):
+        installed = self.work / "standalone"
+        shutil.copytree(EXECUTOR_DIR, installed)
+        env = dict(self.env, HOME=str(self.work), USERPROFILE=str(self.work))
+        cp = subprocess.run([NODE, str(installed / "scripts/spawn-executor.mjs"), "--cwd", str(self.checkout),
+                             "--title", "Standalone", "--planner-socket", self.socket, "--planner-pane", "2",
+                             "--task", "Verify", "--no-reply"], env=env, capture_output=True, text=True, timeout=20)
+        self.assertEqual(cp.returncode, 0, cp.stderr)
+        self.assertEqual(json.loads(cp.stdout)["callback"], "none")
 
     def test_misplaced_window_auto_kills_pane(self):
         self.write_state(spawn_window_id=99)

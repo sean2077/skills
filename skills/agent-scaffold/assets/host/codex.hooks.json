@@ -12,19 +12,6 @@
           }
         ]
       }
-    ],
-    "PostToolUse": [
-      {
-        "matcher": "Edit|Write|apply_patch",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python -X utf8 .agents/tools/hooks.py --budget",
-            "statusMessage": "Checking AGENTS.md budget",
-            "timeout": 30
-          }
-        ]
-      }
     ]
   }
 }

@@ -360,13 +360,19 @@ def plan_projections(
             wanted.append({"path": path, "content": content})
             expected_paths.add(path)
 
-    stale = [
-        path
-        for directory, ext in ((claude_dir, ".md"), (codex_dir, ".toml"))
-        for path in host_agent_paths(root, directory, ext)
-        if path not in expected_paths
-    ]
-    stale_text = {path: read_text(path) for path in stale}
+    stale_text = {}
+    for directory, ext in ((claude_dir, ".md"), (codex_dir, ".toml")):
+        preflight_directory(root, directory)
+        if not directory.is_dir():
+            continue
+        for path in sorted(directory.iterdir()):
+            if path in expected_paths or path.suffix != ext or is_reparse_or_symlink(path) or not path.is_file():
+                continue
+            # Only our own banner makes an unmatched host file eligible for pruning.
+            text = path.read_bytes().decode("utf-8", errors="replace")
+            if is_generated_projection(path, text):
+                stale_text[path] = text
+    stale = list(stale_text)
 
     if check_conflicts:
         adopted_canon = {os.path.normcase(os.path.abspath(str(p))) for p in (adopted_paths or set())}
@@ -394,6 +400,7 @@ def run(
     *,
     check: bool = False,
     quiet: bool = False,
+    report: Optional[dict] = None,
     adopted_paths: Optional[Set[Path]] = None,
 ) -> int:
     subagents = load_subagents(root)
@@ -414,9 +421,9 @@ def run(
             ):
                 drift.append(rel(root, path))
         for path in stale:
-            hand = not is_generated_projection(path, stale_text[path])
-            note = "hand-authored; run agent-scaffold upgrade to adopt" if hand else "no source"
-            drift.append(f"{rel(root, path)} (orphan -- {note})")
+            drift.append(f"{rel(root, path)} (generated orphan)")
+        if report is not None:
+            report.update(agents=len(subagents), drift=drift)
         if drift:
             if not quiet:
                 print(f"generate-subagents --check: DRIFT in {len(drift)} file(s):", file=sys.stderr)
@@ -439,17 +446,12 @@ def run(
             wrote += 1
     pruned = 0
     for path in stale:
-        if is_generated_projection(path, stale_text[path]):
-            path.unlink()
-            pruned += 1
-            if not quiet:
-                print(f"pruned orphan {rel(root, path)}")
-        elif not quiet:
-            print(
-                f"kept {rel(root, path)} -- hand-authored (no generated banner). "
-                "Run agent-scaffold upgrade to adopt it, or delete it by hand.",
-                file=sys.stderr,
-            )
+        path.unlink()
+        pruned += 1
+        if not quiet:
+            print(f"pruned orphan {rel(root, path)}")
+    if report is not None:
+        report.update(agents=len(subagents), written=wrote, pruned=pruned)
     if not quiet:
         print(
             f"generate-subagents: {len(subagents)} subagent(s); {wrote} file(s) written; "
@@ -460,13 +462,27 @@ def run(
 
 def main(argv: Sequence[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--human", action="store_true")
+    parser.add_argument("--verbose", action="store_true")
     parser.add_argument("--check", action="store_true", help="exit 1 on projection drift without writing")
     parser.add_argument("--repo", type=Path, default=None, help="repository root (default: auto-detected)")
     if any(arg in ("-h", "--help") for arg in argv) and list(argv) not in (["-h"], ["--help"]):
         parser.error("-h/--help cannot be combined with other arguments")
     args = parser.parse_args(argv)
     root = (args.repo or Path(__file__).resolve().parents[2]).resolve()
-    return run(root, check=args.check)
+    if args.human:
+        return run(root, check=args.check)
+    report = {}
+    try:
+        rc = run(root, check=args.check, quiet=True, report=report)
+    except (OSError, SystemExit) as exc:
+        rc = 2
+        report["error"] = str(exc)
+    if args.verbose:
+        report["root"] = str(root)
+    report["ok"] = rc == 0
+    print(json.dumps(report, separators=(",", ":")))
+    return rc
 
 
 if __name__ == "__main__":

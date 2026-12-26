@@ -39,11 +39,11 @@ _Avoid_: project tooling, harness source
 ### Project conventions
 
 **Feature switches**:
-The `profile=default|light`, `conventions=on|off`, and `release=on|off` fields in the managed `AGENTS.md` opening comment. Fresh installs default to `profile=default conventions=on release=off`; `upgrade` migrates legacy v1 `domains=` and `.agents/scaffold.json` records into these fields automatically. They record installed asset scope, not completed project-specific guidance.
+The `worktree=on|off`, `conventions=on|off` and `release=on|off` fields in the managed `AGENTS.md` opening comment. Fresh installs default to `worktree=on conventions=on release=off`. They record installed asset scope. Project guidance has its own owners.
 _Avoid_: completion record, settings file
 
 **Convention guide**:
-A generic daily guide installed by **agent-scaffold** under `.agents/conventions/` (or `.agents/tools/release/README.md` with companion `reference.md` when `release=on`) and routed from the managed `AGENTS.md` block. It is scaffold runtime refreshed on upgrade; project documentation wins where more specific and holds project facts.
+A task-specific guide installed by **agent-scaffold** under `.agents/conventions/` (or `.agents/tools/release/README.md` with companion `reference.md` when `release=on`) and routed from the managed `AGENTS.md` block. It is scaffold runtime refreshed on upgrade; project documentation wins where more specific and holds project facts.
 _Avoid_: project guide, template
 
 ### Agent authority

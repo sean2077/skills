@@ -43,6 +43,8 @@ node "$SKILL_DIR/scripts/send-pane.mjs" --name exec-task /path/to/message.txt
 printf '%s' 'Short update' | node "$SKILL_DIR/scripts/send-pane.mjs" --pane 12 --quiet -
 ```
 
+For a local task, `--delegate` arms a single return to the sender and enables automatic file pointers. Add `--inline-large` when the receiver cannot read local files. Preserve final callbacks on progress updates with `--keep-callback`. An armed record needs a receiver Stop hook. Inspect the final evidence before closing a task.
+
 Token-saving and coordination flags:
 
 - `--from-transcript [--transcript-path <path>]`: reads the sender's own latest public assistant text directly from its Claude Code JSONL or Antigravity `transcript_full.jsonl` (fallback `transcript.jsonl`) via bounded tail reads (64 KiB → 4 MiB, skipping thinking/tool calls) so the sender never regenerates a message twice.

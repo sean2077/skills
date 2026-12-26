@@ -519,7 +519,9 @@ class SemverChangelogExtractionTests(unittest.TestCase):
                     changelog, "v1.2.3", existing_output="sentinel\n"
                 )
                 self.assertEqual(1, completed.returncode)
-                self.assertIn("error:", completed.stderr)
+                report = json.loads(completed.stderr)
+                self.assertFalse(report["ok"])
+                self.assertTrue(report["error"])
                 self.assertEqual("sentinel\n", output)
 
     def test_crlf_changelog_yields_lf_release_notes(self) -> None:

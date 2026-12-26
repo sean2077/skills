@@ -69,7 +69,7 @@ class ReleasePlanTests(unittest.TestCase):
     def plan_repo(
         self, repo: Path, target: Optional[str] = None, release_branch: Optional[str] = None
     ) -> tuple[int, dict[str, object]]:
-        command = [sys.executable, str(PLANNER), "--repo", str(repo), "--json"]
+        command = [sys.executable, str(PLANNER), "--repo", str(repo), "--verbose"]
         if target is not None:
             command.extend(["--target", target])
         if release_branch is not None:
@@ -549,7 +549,7 @@ class ReleasePlanTests(unittest.TestCase):
     def test_custom_and_unprefixed_tag_prefix_supported(self) -> None:
         self.tag("1.2.3")
         self.commit("feat: unprefixed feature")
-        completed = self.planner_cli("--repo", str(self.repo), "--tag-prefix", "", "--json")
+        completed = self.planner_cli("--repo", str(self.repo), "--tag-prefix", "", "--verbose")
         self.assertEqual(completed.returncode, 0, completed.stderr)
         report = json.loads(completed.stdout)
         self.assertEqual(report["analysis_scope"], "local-unprefixed-semver")

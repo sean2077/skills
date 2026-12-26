@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for the single-process v2 agent-scaffold core engine."""
+"""Unit tests for the single-process agent-scaffold core engine."""
 from __future__ import annotations
 
 import importlib.util
@@ -20,7 +20,7 @@ CORE_PATH = SKILL / "scripts/harness-core.py"
 
 
 def _load_core():
-    spec = importlib.util.spec_from_file_location("harness_core_v2_test", CORE_PATH)
+    spec = importlib.util.spec_from_file_location("harness_core_test", CORE_PATH)
     mod = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = mod
     spec.loader.exec_module(mod)
@@ -36,11 +36,13 @@ class ManifestAndJsonTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
 
-    def test_default_manifest_validates_schema_v2(self):
-        manifest = CORE.load_manifest(CORE.DEFAULT_MANIFEST)
-        self.assertEqual(manifest["schema_version"], 2)
-        self.assertIn(".agents/tools/worktree.sh", manifest["retired_assets"])
-        self.assertIn(".agents/tools/hooks/hook-paths.py", manifest["retired_assets"])
+    def test_manifest_tracks_retired_content_and_rejects_unsafe_paths(self):
+        manifest = CORE.load_manifest()
+        self.assertEqual(manifest["schema_version"], 3)
+        self.assertIn(".agents/conventions/git.md", manifest["retired_assets"])
+        self.assertTrue(all(len(v) == 64 for v in manifest["retired_assets"].values()))
+        with self.assertRaises(CORE.CoreError):
+            CORE._safe_relative("../escape", "asset")
 
     def test_strict_json_rejects_duplicate_keys_nonfinite_and_surrogates(self):
         for name, raw in (
@@ -83,73 +85,15 @@ class HeaderAndSettingsTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.template = SKILL / "assets/scaffold/AGENTS.harness.md"
 
-    def test_render_and_parse_v2_header_combinations(self):
-        for profile in ("default", "light"):
-            for conv in (True, False):
-                for rel in (True, False):
-                    with self.subTest(profile=profile, conv=conv, rel=rel):
-                        settings = CORE.Settings(profile=profile, conventions=conv, release=rel)
-                        rendered = CORE.render_agents_template(self.template, settings)
-                        self.assertIn(
-                            f"profile={profile} conventions={'on' if conv else 'off'} release={'on' if rel else 'off'}",
-                            rendered.splitlines()[0],
-                        )
-                        self.assertEqual("Worktree-per-change" in rendered, profile == "default")
-                        self.assertEqual(".agents/conventions/docs.md" in rendered, conv)
-                        self.assertEqual(".agents/tools/release/README.md" in rendered, rel)
-                        self.assertEqual("### Convention guides" in rendered, conv or rel)
-                        (self.root / "AGENTS.md").write_text("# Project\n\n" + rendered, encoding="utf-8")
-                        parsed = CORE.resolve_settings(self.root)
-                        self.assertEqual((parsed.profile, parsed.conventions, parsed.release), (profile, conv, rel))
-                        self.assertFalse(parsed.migrated_from_v1)
-
-    def test_resolve_v1_compact_3line_and_unmarked_headers(self):
-        # Compact v1 header with all domains
-        (self.root / "AGENTS.md").write_text(
-            "<!-- agent-scaffold:start (managed; edit outside) profile=default domains=docs,testing,release -->\n"
-            "## Agent Harness\n<!-- agent-scaffold:end -->\n",
-            encoding="utf-8",
-        )
-        s = CORE.resolve_settings(self.root)
-        self.assertEqual((s.profile, s.conventions, s.release, s.migrated_from_v1), ("default", True, True, True))
-
-        # Compact v1 header with domains=none
-        (self.root / "AGENTS.md").write_text(
-            "<!-- agent-scaffold:start (managed; edit outside) profile=light domains=none -->\n"
-            "## Agent Harness\n<!-- agent-scaffold:end -->\n",
-            encoding="utf-8",
-        )
-        s = CORE.resolve_settings(self.root)
-        self.assertEqual((s.profile, s.conventions, s.release, s.migrated_from_v1), ("light", False, False, True))
-
-        # Legacy 3-line v1 header
-        (self.root / "AGENTS.md").write_text(
-            "<!-- agent-scaffold:start -->\n"
-            "<!-- agent-scaffold:profile=light -->\n"
-            "<!-- agent-scaffold:domains=docs,git -->\n"
-            "## Agent Harness\n<!-- agent-scaffold:end -->\n",
-            encoding="utf-8",
-        )
-        s = CORE.resolve_settings(self.root)
-        self.assertEqual((s.profile, s.conventions, s.release, s.migrated_from_v1), ("light", True, False, True))
-
-        # Unmarked legacy default block
-        (self.root / "AGENTS.md").write_text(
-            "<!-- agent-scaffold:start -->\n### Worktree-per-change (hard rule)\n<!-- agent-scaffold:end -->\n",
-            encoding="utf-8",
-        )
-        s = CORE.resolve_settings(self.root)
-        self.assertEqual((s.profile, s.conventions, s.release, s.migrated_from_v1), ("default", True, False, True))
-
-        # Ambiguous unmarked block refuses without explicit --profile
-        (self.root / "AGENTS.md").write_text(
-            "<!-- agent-scaffold:start -->\nCustom body\n<!-- agent-scaffold:end -->\n",
-            encoding="utf-8",
-        )
-        with self.assertRaises(CORE.CoreError):
-            CORE.resolve_settings(self.root)
-        s = CORE.resolve_settings(self.root, profile="light")
-        self.assertEqual(s.profile, "light")
+    def test_render_and_parse_switches(self):
+        import itertools
+        for values in itertools.product((True, False), repeat=3):
+            settings = CORE.Settings(*values)
+            block = CORE.render_agents_template(SKILL / "assets/scaffold/AGENTS.harness.md", settings)
+            self.assertEqual(CORE.resolve_settings(self.root, agents_text=block), settings)
+            self.assertEqual("worktree.py" in block, settings.worktree)
+            self.assertEqual("cli-design.md" in block, settings.conventions)
+            self.assertEqual("release/README.md" in block, settings.release)
 
     def test_malformed_markers_rejected(self):
         (self.root / "AGENTS.md").write_text("<!-- agent-scaffold:start -->\nno end\n", encoding="utf-8")
@@ -170,76 +114,30 @@ class HeaderAndSettingsTests(unittest.TestCase):
                 with self.assertRaises(CORE.CoreError):
                     CORE.parse_managed_header(block)
 
-    def test_resolve_settings_reads_v1_claude_md_when_agents_md_absent(self):
+    def test_unsupported_settings_are_never_inferred(self):
         (self.root / "CLAUDE.md").write_text(
-            "<!-- agent-scaffold:start (managed; edit outside) profile=light domains=release -->\n"
-            "## Agent Harness\n<!-- agent-scaffold:end -->\n",
-            encoding="utf-8",
-        )
-        s = CORE.resolve_settings(self.root)
-        self.assertEqual((s.profile, s.conventions, s.release, s.migrated_from_v1), ("light", False, True, True))
+            "<!-- agent-scaffold:start (managed; edit outside) profile=light -->\n<!-- agent-scaffold:end -->\n")
+        with self.assertRaises(CORE.CoreError):
+            CORE.resolve_settings(self.root)
 
 
 class HookReconciliationTests(unittest.TestCase):
-    def test_prepare_and_merge_upgrades_all_v1_hook_commands_and_preserves_user_hooks(self):
-        claude_src = CORE.load_json(SKILL / "assets/host/claude.settings.json")
-        addition_default = CORE.prepare_hooks(claude_src, "default")
-        addition_light = CORE.prepare_hooks(claude_src, "light")
-        self.assertIn("PreToolUse", addition_default["hooks"])
-        self.assertNotIn("PreToolUse", addition_light["hooks"])
-
-        legacy_existing = {
-            "theme": "dark",
-            "hooks": {
-                "PreToolUse": [
-                    {
-                        "matcher": "Edit|MultiEdit|Write|NotebookEdit",
-                        "hooks": [
-                            {"type": "command", "command": "python -X utf8 \"${CLAUDE_PROJECT_DIR}/.agents/tools/hooks/hook-paths.py\" --guard", "timeout": 30},
-                            {"type": "command", "command": "bash .agents/tools/hooks/trunk_edit_guard.sh", "timeout": 30},
-                            {"type": "command", "command": "echo user-pre-hook", "timeout": 10},
-                            {"type": "prompt", "prompt": "Check whether edit is safe"},
-                        ],
-                    }
-                ],
-                "PostToolUse": [
-                    {
-                        "matcher": "Edit|MultiEdit|Write",
-                        "hooks": [
-                            {"type": "command", "command": "git -c alias.agent-scaffold-hook=!sh .agents/tools/hooks/hook-launcher.sh .agents/tools/hooks/authority_doc_budget.sh", "timeout": 30},
-                            {"type": "command", "command": "python .agents/hooks/format-on-edit.py", "timeout": 15},
-                            {"type": "command", "command": "python -X utf8 .agents/tools/hooks.py --paths | xargs prettier --write", "timeout": 30},
-                            {"type": "command", "command": "python -X utf8 .agents/tools/hooks/hook-paths.py | xargs ruff format", "timeout": 30},
-                        ],
-                    }
-                ],
-                "Notification": None,
-            },
-        }
-        merged_default = CORE.merge_hooks(legacy_existing, addition_default)
-        self.assertEqual(merged_default["theme"], "dark")
-        self.assertEqual([], CORE.verify_hooks(merged_default, addition_default))
-        pre_entries = merged_default["hooks"]["PreToolUse"][0]["hooks"]
-        pre_cmds = [h["command"] for h in pre_entries if h.get("type", "command") == "command"]
-        post_cmds = [h["command"] for h in merged_default["hooks"]["PostToolUse"][0]["hooks"]]
-        self.assertIn("echo user-pre-hook", pre_cmds)
-        self.assertTrue(any(h.get("type") == "prompt" for h in pre_entries))
-        self.assertIn("python .agents/hooks/format-on-edit.py", post_cmds)
-        self.assertIn("python -X utf8 .agents/tools/hooks.py --paths | xargs prettier --write", post_cmds)
-        self.assertIn("python -X utf8 .agents/tools/hooks/hook-paths.py | xargs ruff format", post_cmds)
-        self.assertEqual(len(pre_cmds), 2)
-        self.assertEqual(len(post_cmds), 4)
-
-        # Switching to light removes managed --guard while preserving user & prompt PreToolUse hooks!
-        merged_light = CORE.merge_hooks(merged_default, addition_light)
-        self.assertEqual([], CORE.verify_hooks(merged_light, addition_light))
-        light_pre_entries = merged_light["hooks"]["PreToolUse"][0]["hooks"]
-        self.assertEqual([h.get("command") for h in light_pre_entries if h.get("type") == "command"], ["echo user-pre-hook"])
-        self.assertTrue(any(h.get("type") == "prompt" for h in light_pre_entries))
+    def test_preserve_user_hooks_and_remove_only_scaffold_hooks(self):
+        source = CORE.load_json(SKILL / "assets/host/codex.hooks.json")
+        user = {"type": "command", "command": "python -X utf8 .agents/tools/hooks.py --guard --custom"}
+        budget = {"type": "command", "command": "python -X utf8 .agents/tools/hooks.py --budget"}
+        config = {"hooks": {"PostToolUse": [{"matcher":"Edit", "hooks":[user, budget]}]}, "custom": True}
+        installed = CORE.merge_hooks(config, CORE.prepare_hooks(source, True))
+        self.assertEqual(installed["hooks"]["PostToolUse"][0]["hooks"], [user])
+        self.assertEqual(CORE.verify_hooks(installed, source), [])
+        self.assertEqual(CORE.merge_hooks(installed, source), installed)
+        disabled = CORE.merge_hooks(installed, CORE.prepare_hooks(source, False))
+        self.assertTrue(disabled["custom"])
+        self.assertEqual(list(disabled["hooks"]), ["PostToolUse"])
 
     def test_null_hooks_and_invalid_hook_json_handled_without_crash(self):
         claude_src = CORE.load_json(SKILL / "assets/host/claude.settings.json")
-        addition = CORE.prepare_hooks(claude_src, "default")
+        addition = CORE.prepare_hooks(claude_src, True)
         merged = CORE.merge_hooks({"hooks": None, "theme": "light"}, addition)
         self.assertEqual([], CORE.verify_hooks(merged, addition))
         self.assertEqual([], CORE.verify_hooks({"hooks": None}, {"hooks": None}))
@@ -251,7 +149,7 @@ class HookReconciliationTests(unittest.TestCase):
             (repo / ".claude/settings.json").write_text("[]\n", encoding="utf-8")
             manifest = CORE.load_manifest(CORE.DEFAULT_MANIFEST)
             item = CORE.asset_by_id(manifest, "host.claude-hooks")
-            settings = CORE.Settings("default", True, False)
+            settings = CORE.Settings(True, True, False)
             rec = CORE._inspect_hooks(SKILL, repo, settings, item, for_verify=False)
             self.assertEqual(rec["status"], "attention")
             rec_v = CORE._inspect_hooks(SKILL, repo, settings, item, for_verify=True)
@@ -365,6 +263,8 @@ class EolAndLineReconcileTests(unittest.TestCase):
         )
         checks = {c["id"]: c for c in CORE.line_endings_checks(repo, [".agents/tools/hooks.py"])}
         self.assertEqual(checks["eol.managed-attributes"]["status"], "pass")
+        self.assertNotIn("eol.tracked-crlf", checks)
+        checks = {c["id"]: c for c in CORE.line_endings_checks(repo, ["crlf.txt", "win.bat", "raw.dat"])}
         self.assertIn("eol.tracked-crlf", checks)
         self.assertEqual(checks["eol.tracked-crlf"]["status"], "attention")
         self.assertIn("crlf.txt", checks["eol.tracked-crlf"]["detail"])
@@ -437,18 +337,7 @@ class RuntimeRegressionTests(unittest.TestCase):
                 )
                 self.assertEqual(cp.returncode, 2, cp.stdout + cp.stderr)
 
-        # Budget: root AGENTS.md accessed via symlinked repo alias uses root budget (not nested)
-        repo_alias = self.root / "repo-alias"
-        repo_alias.symlink_to(repo, target_is_directory=True)
-        (repo / "AGENTS.md").write_text("\n".join(f"line {i}" for i in range(5)) + "\n", encoding="utf-8")
-        b_env = dict(env, AUTHORITY_DOC_MAX_ROOT="10", AUTHORITY_DOC_MAX_NESTED="2")
-        cp_b = subprocess.run(
-            [sys.executable, "-X", "utf8", str(repo / ".agents/tools/hooks.py"), "--budget"],
-            input=json.dumps({"cwd": str(repo_alias), "tool_input": {"file_path": "AGENTS.md"}}),
-            env=b_env, capture_output=True, text=True, encoding="utf-8",
-        )
-        self.assertEqual(cp_b.returncode, 0, cp_b.stderr)
-        self.assertEqual(cp_b.stdout.strip(), "", "root AGENTS.md via symlink alias wrongly hit nested budget")
+        self.assertEqual([c["limit"] for c in CORE.budget_checks(repo) if c["path"] == "AGENTS.md"], [8000])
 
     def test_relink_replaces_dir_symlinks_and_detects_non_120000_mode(self):
         relink = CORE._relink_mod()
@@ -542,19 +431,19 @@ class RuntimeRegressionTests(unittest.TestCase):
         subprocess.run(["git", "-C", str(repo), "add", "HEAD"], env=env, check=True)
         subprocess.run(["git", "-C", str(repo), "commit", "-qm", "feat: handle control", "-m", "body\x1e\x1fwith controls"], env=env, check=True)
 
-        cp = subprocess.run([sys.executable, str(planner), "--repo", str(repo), "--json"], env=env, capture_output=True, text=True)
+        cp = subprocess.run([sys.executable, str(planner), "--repo", str(repo), "--verbose"], env=env, capture_output=True, text=True)
         self.assertEqual(cp.returncode, 0, cp.stdout + cp.stderr)
         data = json.loads(cp.stdout)
         self.assertEqual(data["selected_tag"], "v0.1.0")
         self.assertEqual(len(data["commits"]), 1)
 
         # Invalid --tag-prefix exits 2
-        bad = subprocess.run([sys.executable, str(planner), "--repo", str(repo), "--tag-prefix", "bad prefix", "--json"], env=env, capture_output=True, text=True)
+        bad = subprocess.run([sys.executable, str(planner), "--repo", str(repo), "--tag-prefix", "bad prefix", "--verbose"], env=env, capture_output=True, text=True)
         self.assertEqual(bad.returncode, 2)
 
         # Unprefixed CalVer tag triggers tag-format attention (not ignored as invalid SemVer)
         subprocess.run(["git", "-C", str(repo), "tag", "-a", "2026.07", "-m", "calver"], env=env, check=True)
-        cal = subprocess.run([sys.executable, str(planner), "--repo", str(repo), "--tag-prefix", "", "--json"], env=env, capture_output=True, text=True)
+        cal = subprocess.run([sys.executable, str(planner), "--repo", str(repo), "--tag-prefix", "", "--verbose"], env=env, capture_output=True, text=True)
         self.assertEqual(cal.returncode, 1, cal.stdout + cal.stderr)
         cal_data = json.loads(cal.stdout)
         self.assertIn("2026.07", cal_data["other_format_tags"])

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# agent-scaffold.sh — install, plan, verify, or upgrade the v2 Agent harness.
+# agent-scaffold.sh — install, plan, verify, or upgrade the Agent harness.
 #
 # Usage:
 #   bash agent-scaffold.sh <apply|upgrade|plan|verify|doctor> [flags]

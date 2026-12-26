@@ -2,7 +2,7 @@
 
 Read only when selecting a version, preparing release notes, tagging, publishing, or verifying a release. Project release documentation wins on concrete tag format, version authorities, publisher, and completion boundary. Do not hand-edit files in `.agents/tools/release/`; they are refreshed by `agent-scaffold upgrade`.
 
-For ecosystem version-file tables, prerelease promotion walkthroughs, or changelog-backed CI adoption, read [reference.md](reference.md).
+For manual version calculation, ecosystem version-file tables, prerelease promotion walkthroughs, or changelog-backed CI adoption, read [reference.md](reference.md).
 
 ## Invariants
 
@@ -18,7 +18,7 @@ For ecosystem version-file tables, prerelease promotion walkthroughs, or changel
 1. **Inspect policy and fetch tags**: check release docs, remotes, version sources, tag format, changelog/notes owner, signing rules, and CI workflows; fetch tags before selecting a base.
 2. **Run the read-only analyzer** (Python 3.8+):
    ```bash
-   python .agents/tools/release/release-plan.py --repo <repo-root> --json [--target <tag>] [--release-branch <name>] [--tag-prefix <prefix>]
+   python .agents/tools/release/release-plan.py --repo <repo-root> [--target <tag>] [--release-branch <name>] [--tag-prefix <prefix>]
    ```
    - Exit `0` (`status: analyzed`) means local SemVer calculation completed; repository policy and authorization remain caller-verified (`release_policy: not_verified`).
    - Exit `1` (`attention`) must be resolved before mutation; exit `2` is an error.
@@ -36,15 +36,3 @@ For ecosystem version-file tables, prerelease promotion walkthroughs, or changel
    - **Changelog-backed CI**: extract notes strictly via `extract-changelog.py` before publication; never fall back to generated notes on extractor failure.
    - **Project-owned direct publisher / direct forge release**: run the established command (`gh release create <exact-tag> --title <exact-tag> --notes-file <path> --verify-tag` only when the forge is the established surface and no workflow owns it).
 6. **Verify and report**: confirm the release commit is reachable from the remote release line, local and remote tags peel to that commit, and every downstream surface owned by the boundary matches (CI status, version/artifact identity, forge release non-draft/prerelease state and body). Report partial failures explicitly instead of collapsing a pushed tag into "released."
-
-## Manual bump rules (fallback when analyzer does not apply)
-
-Check `git status --long --branch` (confirm clean + no active Git operation), verify HEAD history is not truncated at a shallow boundary, and rank HEAD-reachable tags by SemVer 2.0.0 precedence (never `git tag --sort=version:refname` or `sort -V`).
-
-| Signal in subjects or bodies (`<base>..HEAD`) | Bump |
-|---|---|
-| `!:` before subject colon or uppercase `BREAKING CHANGE:` / `BREAKING-CHANGE:` footer | MAJOR |
-| `feat:` / `feat(scope):` (case-insensitive type) | MINOR |
-| `fix:`, `perf:`, `refactor:`, `docs:`, `chore:`, `test:`, `build:`, `style:`, `ci:` | PATCH |
-
-Default to stable releases. Cut numbered prereleases only when requested: `-alpha.1` → `-beta.1` → `-rc.1` → final.

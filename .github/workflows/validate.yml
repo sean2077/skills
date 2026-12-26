@@ -121,6 +121,7 @@ jobs:
           python scripts/tests/test_agy_sender.py
           python scripts/tests/test_wezterm_sender.py
           python scripts/tests/test_pane_routing.py
+          python scripts/generate_executor_runtime.py --check
           python scripts/tests/test_spawn_executor.py
 
       - name: Check agent-scaffold invariants
@@ -243,7 +244,7 @@ jobs:
           (
             cd "$fixture"
             python -c 'import sys; raise SystemExit(0 if sys.version_info[:2] == (3, 8) else 1)'
-            bash "$GITHUB_WORKSPACE/skills/agent-scaffold/agent-scaffold.sh" plan --json > /dev/null
+            bash "$GITHUB_WORKSPACE/skills/agent-scaffold/agent-scaffold.sh" plan > /dev/null
             bash "$GITHUB_WORKSPACE/skills/agent-scaffold/agent-scaffold.sh" apply --release
             bash "$GITHUB_WORKSPACE/skills/agent-scaffold/agent-scaffold.sh" doctor
             bash "$GITHUB_WORKSPACE/skills/agent-scaffold/agent-scaffold.sh" verify

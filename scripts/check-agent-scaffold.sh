@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# check-agent-scaffold.sh — static quality gate for the agent-scaffold v2 skill.
+# check-agent-scaffold.sh — static quality gate for the agent-scaffold skill.
 #
 # Usage: bash scripts/check-agent-scaffold.sh [-h|--help]
 # Checks syntax, LF/executable contracts, manifest validity, host hook wiring,
-# runtime invariants, and this repository's dogfooded v2 copies.
+# runtime invariants, and this repository's dogfooded copies.
 # Exit 0 clean, 1 on any failed invariant. Requires bash, git, and Python 3.8+.
 set -uo pipefail
 
@@ -106,17 +106,15 @@ codex_config="$skill/assets/host/codex.hooks.json"
 # shellcheck disable=SC2016
 grep -qF 'python -X utf8 \"${CLAUDE_PROJECT_DIR}/.agents/tools/hooks.py\" --guard' "$claude_config" \
   || fail "claude.settings.json does not anchor --guard on \${CLAUDE_PROJECT_DIR}/.agents/tools/hooks.py"
-# shellcheck disable=SC2016
-grep -qF 'python -X utf8 \"${CLAUDE_PROJECT_DIR}/.agents/tools/hooks.py\" --budget' "$claude_config" \
-  || fail "claude.settings.json does not anchor --budget on \${CLAUDE_PROJECT_DIR}/.agents/tools/hooks.py"
 if grep -qE '\$\{[A-Za-z_][A-Za-z0-9_]*:-' "$claude_config"; then
   fail "claude.settings.json uses bash \${VAR:-default}"
 fi
 
 grep -qF 'python -X utf8 .agents/tools/hooks.py --guard' "$codex_config" \
   || fail "codex.hooks.json does not invoke .agents/tools/hooks.py --guard"
-grep -qF 'python -X utf8 .agents/tools/hooks.py --budget' "$codex_config" \
-  || fail "codex.hooks.json does not invoke .agents/tools/hooks.py --budget"
+if grep -qF -- '--budget' "$claude_config" "$codex_config"; then
+  fail "retired budget hook registered"
+fi
 if grep -qF '$' "$codex_config"; then
   fail "codex.hooks.json contains a \$ expansion"
 fi
@@ -134,11 +132,7 @@ for marker in \
   '<!-- agent-scaffold:worktree:start -->' \
   '<!-- agent-scaffold:conventions:start -->' \
   '<!-- agent-scaffold:release:start -->' \
-  '## Agent Harness' \
-  '### Session and task context' \
-  '### Authority documents (hard rules)' \
-  '### Project terminology (hard rule)' \
-  '### Sources and projections'; do
+  '## Agent Harness'; do
   grep -qF "$marker" "$harness_template" \
     || fail "AGENTS.harness.md lost required anchor: $marker"
 done
@@ -175,7 +169,7 @@ fi
 grep -qE '\]\((\./)?CONTEXT\.md\)' "$repo/AGENTS.md" \
   || fail "dogfood AGENTS.md no longer declares CONTEXT.md as the terminology source"
 
-# Dogfood parity via the single-process v2 verifier + exact copy check.
+# Dogfood parity via the single-process verifier + exact copy check.
 if [ -d "$repo/.agents/tools" ]; then
   dogfood_assets=""
   if ! dogfood_assets="$(run_py "$core" assets list --target "$repo")"; then

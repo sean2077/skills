@@ -10,6 +10,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import secrets
 import shutil
@@ -281,7 +282,7 @@ def create_relative_link(link: Path, resolved_target: Path, target: str, action:
     return True
 
 
-def sync_skills(repo: Path, *, skip_doctor: bool = False) -> int:
+def sync_skills(repo: Path, *, skip_doctor: bool = False, report: Optional[dict] = None) -> int:
     for rel in SKILL_DIRECTORIES:
         require_real_directory(within_repo(repo, rel))
     if not skip_doctor:
@@ -307,10 +308,8 @@ def sync_skills(repo: Path, *, skip_doctor: bool = False) -> int:
             made += 1
             if action == "materialize-placeholder":
                 materialized += 1
-    print(
-        f"relink: {len(sources)} skills; {made} link(s) (re)created; "
-        f"{len(stale)} stale pruned; {materialized} target-text placeholder(s) materialized"
-    )
+    if report is not None:
+        report.update(made=made, pruned=len(stale), materialized=materialized, skills=len(sources))
     return 0
 
 
@@ -329,7 +328,7 @@ def _index_modes(repo: Path, prefix: str) -> dict:
     return modes
 
 
-def check_skills(repo: Path) -> int:
+def check_skills(repo: Path, *, report: Optional[dict] = None) -> int:
     for rel in SKILL_DIRECTORIES:
         require_real_directory(within_repo(repo, rel))
     sources = skill_sources(repo)
@@ -355,12 +354,11 @@ def check_skills(repo: Path) -> int:
             if link.is_symlink() and managed_skill_target(read_target(link)):
                 if link.name.startswith("_") or link.name not in names:
                     failures.append(f"stale managed skill projection: .claude/skills/{link.name}")
-    if failures:
-        for item in failures:
-            print(f"FAIL: {item}", file=sys.stderr)
-        return 1
-    print(f"OK: skill projections in sync ({len(sources)} skill(s))")
-    return 0
+    if report is not None:
+        report["skills"] = len(sources)
+        if failures:
+            report["errors"] = failures
+    return int(bool(failures))
 
 
 def default_repo() -> Path:
@@ -376,6 +374,8 @@ def default_repo() -> Path:
 def main(argv: Sequence[str]) -> int:
     configure_stdio()
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--human", action="store_true")
+    parser.add_argument("--verbose", action="store_true")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true", help="verify skill projections without writing")
     mode.add_argument("--doctor", action="store_true", help="check real-symlink capability")
@@ -386,20 +386,26 @@ def main(argv: Sequence[str]) -> int:
     repo = (args.repo or default_repo()).resolve()
     if not (repo / ".git").exists():
         raise ContractError(f"not a git repository root: {repo}")
+    status = {}
+    rc = 0
     if args.doctor:
         doctor(repo)
-        value, origin = effective_symlink_config(repo)
-        suffix = f" ({origin})" if origin else ""
-        print(f"OK: file and directory symlink probes passed; effective core.symlinks={value or 'unset'}{suffix}")
-        return 0
-    if args.check:
-        return check_skills(repo)
-    return sync_skills(repo)
+        if args.verbose:
+            status["symlinks"], status["origin"] = effective_symlink_config(repo)
+    elif args.check:
+        rc = check_skills(repo, report=status)
+    else:
+        rc = sync_skills(repo, report=status)
+    if args.verbose:
+        status["repo"] = str(repo)
+    status["ok"] = rc == 0
+    print(" ".join(f"{k}={v}" for k, v in status.items()) if args.human else json.dumps(status, separators=(",", ":")))
+    return rc
 
 
 if __name__ == "__main__":
     try:
         raise SystemExit(main(sys.argv[1:]))
     except ContractError as exc:
-        print(f"relink-skills: {exc}", file=sys.stderr)
+        print(json.dumps({"ok": False, "error": str(exc)}))
         raise SystemExit(2)

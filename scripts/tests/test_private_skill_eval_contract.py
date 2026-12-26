@@ -142,9 +142,9 @@ class PrivateSkillVerifierTest(unittest.TestCase):
             def drift_report(*expected: str) -> None:
                 checked = generate("--check")
                 self.assertEqual(1, checked.returncode)
-                self.assertIn("DRIFT in", checked.stderr)
-                for relative in expected:
-                    self.assertIn(relative, checked.stderr)
+                report = json.loads(checked.stdout)
+                self.assertFalse(report["ok"])
+                self.assertCountEqual(expected, report["drift"])
 
             before = snapshot()
             self.assertEqual(0, generate("--check").returncode)

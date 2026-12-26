@@ -1,12 +1,13 @@
 # Project Conventions (Phase 2 Agent Guidance)
 
-The installer ships deterministic generic rules under `.agents/conventions/` (and `.agents/tools/release/` when `--release` is active). The Agent's Phase 2 job is to adopt the project's existing documentation homes and record only **project-specific facts** that a new Agent needs on day one — never copying the generic rules or imposing new directory trees, templates, or policies.
+Keep stable frequent commands, their working directory and delivery boundaries at the project entry point. Link exceptions and changing details to their actual owners. Preserve local language, layout, policies and tools. Add only applicable project facts. Do not require an empty glossary, checklist or extra directory structure.
 
 ## Scope & authorization
 
 - **Previews, `plan`, `doctor`, `verify`**: assess gaps read-only; never write files or run setup/build commands.
-- **Runtime-only requests**: run installer `apply`/`upgrade` and `verify` only; report `project_guidance: not-assessed` separately.
-- **Full initialization / upgrade**: inspect existing entry points (`AGENTS.md`, `README.md`, `CONTRIBUTING.md`, `docs/`, `Makefile`, `package.json`, `pyproject.toml`, CI workflows) before expanding the scan. Reuse existing answers; repair confirmed drift in its current home without restoring deliberately renamed, merged, or deleted guides.
+- **Runtime-only requests**: run `apply` or `upgrade` with its built-in verification; report `project_guidance: not-assessed` separately.
+- **Upgrade**: fix only directly affected guidance.
+- **Full initialization / explicit audit**: inspect existing entry points (`AGENTS.md`, `README.md`, `CONTRIBUTING.md`, `docs/`, `Makefile`, `package.json`, `pyproject.toml`, CI workflows) before expanding the scan. Reuse existing answers; repair confirmed drift in its current home without restoring deliberately renamed, merged, or deleted guides.
 
 ## Project facts to capture (only what is missing and applicable)
 
@@ -16,7 +17,7 @@ The installer ships deterministic generic rules under `.agents/conventions/` (an
 | **Commands & env** | Real build/lint/check commands, required cwd, side effects, offline vs live/sandbox scope, and authorized package manager. | Never run unfamiliar or mutating setup commands just to probe them. |
 | **Testing** | Actual test runner/discovery command, test locations, coverage gates, real vs mocked dependency boundaries, and whether TDD is optional or scoped-mandatory. | Do not impose TDD, change coverage floors, or add test frameworks without authorization. |
 | **Specifications** | Where design docs/ADRs/specs live and how draft vs accepted status is marked. | Never promote a draft or settle open decisions while documenting them. |
-| **Terminology** | Link to the project's existing glossary (or root `CONTEXT.md` / `CONTEXT-MAP.md`) and canonical language(s). | Do not invent a glossary if no project-specific terms need disambiguation yet. |
+| **Terminology** | For domain changes, link and maintain the actual glossary. Use a declared owner, then `CONTEXT-MAP.md` or `CONTEXT.md`. Skip maps when the domain is known. Record equivalent names in each language and old terms reserved for history or compatibility. | Do not invent a glossary if no project-specific terms need disambiguation yet. |
 | **Git & delivery** | Commit message/trailer style, branch/PR workflow, merge ownership, and release/tag policy (version files, changelog owner, publisher, completion boundary — only if the project ships releases). | Selecting conventions or `--release` never authorizes pushing, tagging, or publishing. |
 
 ## Incremental maintenance & verification

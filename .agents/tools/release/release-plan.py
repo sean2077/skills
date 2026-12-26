@@ -462,9 +462,14 @@ def build_plan(
     return result
 
 
-def emit(plan: Dict[str, Any], as_json: bool) -> None:
-    if as_json:
-        print(json.dumps(plan, ensure_ascii=False, indent=2, sort_keys=True))
+def emit(plan: Dict[str, Any], args: argparse.Namespace) -> None:
+    if not args.human:
+        report = plan if args.verbose else {
+            k: v for k, v in plan.items()
+            if k in {"status", "release_policy", "analysis_scope", "base", "release_notes_base", "inferred_bump",
+                     "selected_tag", "attention", "warnings", "error", "other_format_tags"} and v
+        }
+        print(json.dumps(report, ensure_ascii=False, separators=(",", ":")))
         return
     base = plan.get("base") or {}
     print(f"status: {plan['status']}")
@@ -486,7 +491,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--target", help="exact target tag, e.g. v1.2.0 or v2.0.0-rc.1")
     parser.add_argument("--release-branch", help="expected release branch from repository policy")
     parser.add_argument("--tag-prefix", default="v", help="tag prefix before X.Y.Z (default: 'v'; pass '' for unprefixed)")
-    parser.add_argument("--json", action="store_true", help="emit the stable JSON report")
+    parser.add_argument("--human", action="store_true", help="render a readable summary")
+    parser.add_argument("--verbose", action="store_true", help="include all checks and commits")
     raw = list(sys.argv[1:] if argv is None else argv)
     if any(value in ("-h", "--help") for value in raw) and raw not in (["-h"], ["--help"]):
         parser.error("-h/--help cannot be combined with other arguments")
@@ -516,9 +522,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "attention": [],
             "warnings": [],
         }
-        emit(plan, args.json)
+        emit(plan, args)
         return 2
-    emit(plan, args.json)
+    emit(plan, args)
     return 0 if plan["status"] == "analyzed" else 1
 
 

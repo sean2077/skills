@@ -48,8 +48,7 @@ Commit `.agents/subagents/<name>/` together with its generated `.claude/agents/<
 
 ## Adopting hand-authored host agents
 
-The skill-internal importer (`<skill-dir>/scripts/import-subagents.py`) runs automatically during `agent-scaffold apply` and `upgrade` (and preflights during `plan`):
+Leave host-only files alone during routine installation, verification and upgrades. To adopt all recognized hand-authored files on explicit request, first check `python <skill-dir>/scripts/import-subagents.py --repo <repo> --preflight`. Remove `--preflight` to import.
 
 - Generated projections (with the position-bound banner) are skipped; hand-authored `.claude/agents/<name>.md` and `.codex/agents/<name>.toml` files are merged into `.agents/subagents/<name>/` and re-projected.
 - **Fail-closed conflict checks**: refuses adoption before any write if an `.agents/subagents/<name>/` source already exists, if filename != declared `name`, if Claude and Codex copies disagree on `description` or instructions, or if unsupported YAML/TOML structures (comments, nested tables, non-UTF-8 escapes) would be lost on projection.
-- To adopt new hand-authored host agents later, run `agent-scaffold upgrade` (or `python <skill-dir>/scripts/import-subagents.py --repo <repo>`).

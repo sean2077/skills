@@ -13,11 +13,11 @@ node "$SKILL_DIR/scripts/spawn-executor.mjs" \
   [--effort <level>] [--model <id>] [--permission-mode yolo|default|acceptEdits|plan] \
   [--name "exec-t1"] [--planner-pane <id>] [--planner-socket <sock>] \
   [--task "<brief>" | --task-file <abs_path> | -] \
-  [--reply-to-self | --reply-to-pane <id>] [--result-file <abs_path>] \
+  [--reply-to-self | --reply-to-pane <id> | --no-reply] [--result-file <abs_path>] \
   [--ready-timeout-ms 15000] [--keep-shell] [--quiet] [-- <program> [arg...]]
 ```
 
-Locally in one process it resolves the planner's `(socket, pane_id)` via env or `pane-registry.mjs` (no `/proc`), builds clean-env argv stripping `NO_COLOR`/`CLAUDECODE`/`CLAUDE_PID`/`CLAUDE_CODE_*`/`ANTIGRAVITY_*` (POSIX `sh -c` on Unix, PowerShell `pwsh` on Windows), spawns in the same window, auto-kills on `window_id` mismatch (`misplaced`) or `Transcript saving is off` (`transcript_saving_off`), sets the tab title, polls `get-text` locally for TUI readiness (surfacing `prompt_blocked` with a short hint without dumping screens), arms a pane-keyed one-shot callback in `<registryRoot>/_callbacks/` when `--reply-to-*` is set, delivers the initial task in-process via `sendWeztermText`, and prints one compact JSON line (or 1-line summary with `--quiet`).
+Locally in one process it resolves the planner's `(socket, pane_id)` via env or `pane-registry.mjs` (no `/proc`), builds clean-env argv stripping `NO_COLOR`/`CLAUDECODE`/`CLAUDE_PID`/`CLAUDE_CODE_*`/`ANTIGRAVITY_*` (POSIX `sh -c` on Unix, PowerShell `pwsh` on Windows), spawns in the same window, auto-kills on `window_id` mismatch (`misplaced`) or `Transcript saving is off` (`transcript_saving_off`), sets the tab title, polls `get-text` locally for TUI readiness (surfacing `prompt_blocked` with a short hint without dumping screens), arms a pane-keyed one-shot callback in `<registryRoot>/_callbacks/` for a task unless `--no-reply` is set, delivers the initial task in-process via `sendWeztermText`, and prints one compact JSON line (or 1-line summary with `--quiet`).
 
 Use the manual steps below when debugging a failed spawn, resolving an ambiguous multi-window setup, or working without Node.js.
 
@@ -39,13 +39,13 @@ The launcher uses `sh` or `pwsh -NoProfile`. For a shell alias or function, pass
 
 ## Resolve the GUI and window
 
-The executor tab must be created in the **same window** as the planner's tab. First select the correct GUI/mux instance, then use `spawn --pane-id` to derive the window from the planner pane; do not use `--new-window`. Pane/window numbers alone do not identify an instance.
+Use the planner’s window when it has one. For Codex Desktop with a known thread ID, the launcher accepts a single registered WezTerm socket and a single window, or an explicit `--planner-socket` and numeric `--planner-pane`. The pane anchors the window. Replies go to the Desktop thread. First select the correct GUI/mux instance, then use `spawn --pane-id` to derive the window from the planner pane; do not use `--new-window`. Pane/window numbers alone do not identify an instance.
 
 1. **Inherited environment (fastest):** Keep `WEZTERM_PANE` and `WEZTERM_UNIX_SOCKET` together when both are present. The socket selects the instance; the pane selects its window/domain.
-2. **Cross-platform pane registry (Windows, Linux, macOS — preferred when `WEZTERM_*` was stripped):** Hosts such as Claude Code or `agy` may strip `WEZTERM_*` from tool shells. Query the shared pane registry through `agent-messaging`'s `pane-registry.mjs`, which recovers `(wezterm_socket, pane_id)` from `CLAUDE_CODE_SESSION_ID` or `ANTIGRAVITY_CONVERSATION_ID` without `/proc`:
+2. **Cross-platform pane registry (Windows, Linux, macOS — preferred when `WEZTERM_*` was stripped):** Hosts such as Claude Code or `agy` may strip `WEZTERM_*` from tool shells. Query the shared pane registry through the bundled `pane-registry.mjs`, which recovers `(wezterm_socket, pane_id)` from `CLAUDE_CODE_SESSION_ID` or `ANTIGRAVITY_CONVERSATION_ID` without `/proc`:
 
    ```bash
-   node "$MESSAGING_SKILL_DIR/scripts/pane-registry.mjs" self
+   node "$SKILL_DIR/scripts/pane-registry.mjs" self
    ```
 
 3. **OS fallbacks (only if the registry has no live record for this session):**
@@ -113,7 +113,7 @@ If the ids differ, close only the new executor pane through that same instance a
 | Split | `wezterm cli split-pane ...` |
 | Title | `wezterm cli set-tab-title --pane-id <pane> "<title>"` |
 | Read screen | `wezterm cli get-text --pane-id <pane>` |
-| Type (guarded) | `node "$MESSAGING_SKILL_DIR/scripts/send-wezterm.mjs" --pane <pane> --socket "$planner_socket" ...` |
+| Type (guarded) | `node "$SKILL_DIR/scripts/send-wezterm.mjs" --pane <pane> --socket "$planner_socket" ...` |
 | Type (raw fallback) | `wezterm cli send-text [--no-paste] --pane-id <pane> "text"` |
 | Select executor tab | `wezterm cli activate-tab --tab-id <tab-id>` (use the executor's `tab_id` from `list`) |
 | Close | `wezterm cli kill-pane --pane-id <pane>` |
@@ -165,16 +165,16 @@ For Antigravity on Windows, select `$env:AGY_BIN` or `agy.exe` and invoke it wit
 
 Keep the same environment-stripping wrapper when resuming an executor in a new tab or invoking the executor inside a login shell (for example `zsh -ic '...; exec zsh'` if the tab must stay open after exit).
 
-`--dangerously-skip-permissions` activates YOLO for a Claude executor. `--allow-dangerously-skip-permissions` alone only makes the mode available and does not activate it. Keep the explicit permission flag when using a shell wrapper or resuming a persisted executor, unless a narrower mode was requested. See the [permission default](../SKILL.md#permission-default) and the official [Claude Code CLI reference](https://code.claude.com/docs/en/cli-reference).
+`--dangerously-skip-permissions` activates YOLO for a Claude executor. `--allow-dangerously-skip-permissions` alone only makes the mode available and does not activate it. Keep the explicit permission flag when using a shell wrapper or resuming a persisted executor, unless a narrower mode was requested. See the [permission default](../SKILL.md#visible-executors) and the official [Claude Code CLI reference](https://code.claude.com/docs/en/cli-reference).
 
 ## Deliver the first task
 
-Cold-start first-task delivery happens before or right as the new session registers for native IPC. Prefer `agent-messaging`'s guarded `send-wezterm.mjs`, which verifies the foreground agent process, checks the screen tail for blocking dialogs or bare shell prompts, pastes via stdin, submits `"\r"` separately, and performs a single local read-back check:
+Cold-start first-task delivery happens before or right as the new session registers for native IPC. Prefer the bundled guarded `send-wezterm.mjs`, which verifies the foreground agent process, checks the screen tail for blocking dialogs or bare shell prompts, pastes via stdin, submits `"\r"` separately, and performs a single local read-back check:
 
 ```bash
-node "$MESSAGING_SKILL_DIR/scripts/send-wezterm.mjs" --pane "$executor_pane" --socket "$planner_socket" --expect claude --check
+node "$SKILL_DIR/scripts/send-wezterm.mjs" --pane "$executor_pane" --socket "$planner_socket" --expect claude --check
 printf '%s' "You are the executor. ..." | \
-  node "$MESSAGING_SKILL_DIR/scripts/send-wezterm.mjs" --pane "$executor_pane" --socket "$planner_socket" --expect claude -
+  node "$SKILL_DIR/scripts/send-wezterm.mjs" --pane "$executor_pane" --socket "$planner_socket" --expect claude -
 ```
 
 If `send-wezterm.mjs` is unavailable, read `get-text` first to confirm the effective permission mode and normal prompt (no startup dialog), send bracketed paste and Enter separately, and read back once:
