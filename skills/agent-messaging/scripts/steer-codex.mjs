@@ -1,28 +1,23 @@
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import {
-  chmodSync,
   closeSync,
   existsSync,
   fstatSync,
   lstatSync,
-  mkdirSync,
   openSync,
   readdirSync,
   readFileSync,
   readSync,
-  renameSync,
   statSync,
   unlinkSync,
-  writeFileSync,
 } from "node:fs";
 import net from "node:net";
 import os, { constants as osConstants } from "node:os";
 import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 
 const DEFAULT_SPILL_BYTES = 2048;
-const SUMMARY_MAX_LINES = 5;
-const SUMMARY_MAX_CHARS = 400;
+
 const DEFAULT_VERIFY_PICKUP_SECS = 12;
 
 const usage = [
@@ -36,6 +31,7 @@ const usage = [
   "--no-queue: require live delivery without adding a queued message.",
   "--verify-pickup[=SECS]: after queue delivery, poll local Codex state up to SECS (default 12, max 60) to verify consumption.",
   "--file-pointer <path> [--summary <text>]: send a compact file pointer instead of inlining.",
+  "--delegate: request one reply and spill long tasks only for local delivery.",
   "--auto-file-pointer [--spill-bytes <N>] [--spill-dir <dir>]: spill large messages (>2048 B) to a private file and send a pointer.",
   "--arm-reply-self | --arm-reply-to <pane_id> [--reply-socket <sock>] [--result-file <path>]: arm a one-shot Stop-hook callback for TARGET_THREAD_ID.",
   "--keep-callback: do not auto-disarm caller callbacks targeting TARGET_THREAD_ID after delivery.",
@@ -116,6 +112,9 @@ function parseArgs(argv) {
         return { error: "--verify-pickup seconds must be between 1 and 60" };
       }
       verifyPickupSecs = parsed;
+    } else if (arg === "--delegate") {
+      armReplySelf = true;
+      autoFilePointer = !process.env.TARGET_CODEX_ENDPOINT;
     } else if (arg === "--auto-file-pointer") {
       autoFilePointer = true;
     } else if (arg === "--arm-reply-self") {
@@ -488,65 +487,6 @@ function closeLiveConnection() {
 function isLocalDirectory(path) {
   return path && isAbsolute(path) && !/[\r\n\0]/.test(path) &&
     statSync(path, { throwIfNoEntry: false })?.isDirectory();
-}
-
-function buildCompactSummary(text) {
-  const lines = String(text || "")
-    .split(/\r?\n/)
-    .map(line => line.trim())
-    .filter(line => line.length > 0)
-    .slice(0, SUMMARY_MAX_LINES);
-  let joined = lines.join("\n");
-  if (joined.length > SUMMARY_MAX_CHARS) {
-    joined = joined.slice(0, SUMMARY_MAX_CHARS - 3).trimEnd() + "...";
-  }
-  return joined;
-}
-
-function pruneSpillDir(dir, maxAgeMs = 24 * 60 * 60 * 1000, maxScan = 64) {
-  let names;
-  try { names = readdirSync(dir); } catch { return; }
-  const cutoff = Date.now() - maxAgeMs;
-  const limit = Math.min(names.length, maxScan);
-  for (let i = 0; i < limit; i += 1) {
-    const name = names[i];
-    if (!name.startsWith("msg-") || !name.endsWith(".md")) continue;
-    const full = join(dir, name);
-    try {
-      const st = lstatSync(full);
-      if (st.isFile() && st.mtimeMs < cutoff) unlinkSync(full);
-    } catch {}
-  }
-}
-
-function writeSpillFileAtomic(dir, content) {
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const filename = `msg-${Date.now()}-${randomBytes(4).toString("hex")}.md`;
-  const targetPath = resolve(dir, filename);
-  const tmpPath = resolve(dir, `.tmp.${process.pid}.${randomBytes(6).toString("hex")}`);
-  try {
-    writeFileSync(tmpPath, content, { encoding: "utf8", mode: 0o600, flag: "wx" });
-    if (process.platform !== "win32") {
-      try { chmodSync(tmpPath, 0o600); } catch {}
-    }
-    renameSync(tmpPath, targetPath);
-    pruneSpillDir(dir);
-    return targetPath;
-  } catch (error) {
-    try { unlinkSync(tmpPath); } catch {}
-    throw error;
-  }
-}
-
-function buildFilePointerMessage(filePath, summary) {
-  const absPath = resolve(filePath);
-  const st = statSync(absPath, { throwIfNoEntry: false });
-  if (!st) throw new Error(`File pointer target does not exist: ${absPath}`);
-  if (!st.isFile()) throw new Error(`File pointer target is not a regular file: ${absPath}`);
-  const cleanSummary = typeof summary === "string" && summary.trim() ? summary.trim() : null;
-  return cleanSummary
-    ? `[File pointer (${st.size} bytes): ${absPath}]\nSummary: ${cleanSummary}`
-    : `[File pointer (${st.size} bytes): ${absPath}]\nRead this file directly.`;
 }
 
 function queueFallback(reason, threadId, text, endpoint, home, authToken) {
@@ -983,7 +923,10 @@ async function run() {
   const source = opts.positional[0];
   if (!opts.checkOnly) {
     if (opts.filePointer !== null) {
-      text = buildFilePointerMessage(opts.filePointer, opts.summary);
+      const { buildFilePointerMessage } = await import("./message-body.mjs");
+      const pointer = buildFilePointerMessage(opts.filePointer, opts.summary);
+      if (pointer.error) throw new Error(pointer.error);
+      text = pointer.content;
     } else {
       try {
         text = source === undefined ? process.env.MESSAGE
@@ -995,10 +938,11 @@ async function run() {
       const rawBytes = Buffer.byteLength(text, "utf8");
       if (rawBytes > opts.spillBytes) {
         const dir = opts.spillDir ? resolve(opts.spillDir) : join(os.homedir(), "tmp", "handoff", "auto");
-        spilledTo = writeSpillFileAtomic(dir, text);
+        const { spillMessage } = await import("./message-body.mjs");
+        const spill = spillMessage(dir, text);
+        spilledTo = spill.file;
         originalBytes = rawBytes;
-        const summaryText = buildCompactSummary(text);
-        text = `[Full message (${rawBytes} bytes) saved to: ${spilledTo}]\nSummary:\n${summaryText}`;
+        text = spill.content;
       }
     }
   }

@@ -54,9 +54,7 @@ evidence of measured gains.
 
 ## Installed-guide pairs
 
-The retirement and timeout pairs are built the same way. In each pair, both cases have identical project instructions and the same rendered `profile=light conventions=on release=off` managed harness block. The `-installed-guide` case includes `.agents/conventions/docs.md` and its `### Convention guides` route; its bare control strips only that `### Convention guides` section and omits `.agents/conventions/docs.md`.
-The control is a deliberate route ablation, not a valid installation to pass scaffold `verify`.
-This keeps unrelated harness rules out of the treatment difference.
+The retirement and timeout pairs use the same project instructions and `worktree=off conventions=on release=off` block. Each installed-guide case adds only `.agents/conventions/docs.md` and its direct link. The control omits just that file and link.
 
 The shared prompt directs the Agent to read `AGENTS.md`, permits file reads/edits, and forbids
 command execution or code changes. It never names the convention guide. The pair tests following

@@ -2,8 +2,8 @@
 """Cross-platform worktree-per-change lifecycle manager for agent-scaffold.
 
 Subcommands:
-  new <name> [--type <type>] [--trunk <branch>]
-      Create branch <type>/<name> and linked worktree .worktrees/<name> from trunk tip.
+  new <name> [--type <type>] [--trunk <branch>] [--sync]
+      Create branch <type>/<name> and linked worktree .worktrees/<name> from local trunk. --sync fetches and fast-forwards first.
   done --dir <wt> [--trunk <branch>] [--message <msg>] [--no-push] [--keep-branch]
       From outside the target, merge into trunk (--no-ff), ff-only push, and remove the
       worktree + branch. Clean detached release worktrees are removed via the same guard.
@@ -16,12 +16,14 @@ Subcommands:
   list
       Show `git worktree list` for this repository.
 
+Output: compact JSON by default, --verbose for detail or --human for text.
 Exit codes: 0 = ok, 2 = refused/failed, 3 = unregistered cleanup pending.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import shlex
@@ -47,8 +49,15 @@ class WorktreeError(RuntimeError):
         self.code = code
 
 
+# One operation per process. Preserve the last completed step on failure.
+result: Dict[str, Any] = {}
+messages: List[str] = []
+
+
 def log(message: str) -> None:
-    print(f"[worktree] {message}")
+    messages.append(message)
+    if message.startswith("WARN:"):
+        result.setdefault("warnings", []).append(message[5:].strip())
 
 
 def identity(path: str) -> str:
@@ -81,6 +90,7 @@ def run_git(
     extra_env: Optional[Dict[str, str]] = None,
 ) -> subprocess.CompletedProcess:
     env = os.environ.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
     for key in GIT_ENV_STRIP:
         env.pop(key, None)
     if extra_env:
@@ -95,7 +105,10 @@ def run_git(
     if not capture_bytes:
         kwargs.update(text=True, encoding="utf-8", errors="replace")
     git_bin = shutil.which("git", path=env.get("PATH")) or "git"
-    completed = subprocess.run([git_bin, "-C", str(cwd), *args], **kwargs)
+    try:
+        completed = subprocess.run([git_bin, "-C", str(cwd), *args], timeout=120, **kwargs)
+    except subprocess.TimeoutExpired as exc:
+        raise WorktreeError(f"git {args[0]} timed out. Check repository state before retrying.") from exc
     if check and completed.returncode != 0:
         err = completed.stderr if not capture_bytes else completed.stderr.decode("utf-8", "replace")
         out = completed.stdout if not capture_bytes else completed.stdout.decode("utf-8", "replace")
@@ -509,11 +522,40 @@ class _SingleOption(argparse.Action):
         setattr(namespace, self.dest, values)
 
 
+def tracked_remote(root: Path, trunk: str) -> Tuple[str, str, str]:
+    upstream = run_git(root, "for-each-ref", "--format=%(upstream:remotename)%09%(upstream:remoteref)%09%(upstream)",
+                       f"refs/heads/{trunk}").stdout.strip().split("\t")
+    if len(upstream) != 3 or not all(upstream) or upstream[0] == "." or not upstream[1].startswith("refs/heads/"):
+        raise WorktreeError(f"configure a remote upstream for {trunk} before syncing or publishing")
+    remote, destination, tracking = upstream
+    run_git(root, "fetch", "--no-tags", "--no-recurse-submodules", "--", remote, destination)
+    tip = run_git(root, "rev-parse", "--verify", tracking).stdout.strip()
+    if tip != run_git(root, "rev-parse", "--verify", "FETCH_HEAD").stdout.strip():
+        raise WorktreeError(f"upstream changed while fetching {trunk}")
+    return remote, destination, tip
+
+
+def sync_branch(root: Path, trunk: str) -> None:
+    _, _, remote_tip = tracked_remote(root, trunk)
+    ahead, behind = map(int, run_git(root, "rev-list", "--left-right", "--count",
+                                     f"refs/heads/{trunk}...{remote_tip}").stdout.split())
+    if ahead and behind:
+        raise WorktreeError(f"{trunk} diverged ({ahead} ahead, {behind} behind). Resolve it before creating a task.")
+    result.update(sync="ahead" if ahead else "equal", ahead=ahead)
+    if behind:
+        tree = worktree_dir_for_branch(root, trunk)
+        if not tree or run_git(tree, "status", "--porcelain").stdout:
+            raise WorktreeError(f"fast-forward requires a clean checkout of {trunk}")
+        run_git(tree, "merge", "--ff-only", remote_tip)
+        result.update(sync="fast_forward", trunk_revision=remote_tip)
+
+
 def cmd_new(root: Path, common_git: Path, args: Sequence[str]) -> int:
     parser = _WorktreeParser(prog="worktree new", add_help=False)
     parser.add_argument("name", help="lowercase kebab-case worktree name")
     parser.add_argument("--type", dest="branch_type", action=_SingleOption, default=None)
     parser.add_argument("--trunk", action=_SingleOption, default=None)
+    parser.add_argument("--sync", action="store_true")
     ns = parser.parse_args(list(args))
     name = ns.name
     branch_type = ns.branch_type or "feat"
@@ -529,15 +571,18 @@ def cmd_new(root: Path, common_git: Path, args: Sequence[str]) -> int:
     wt_dir = root / ".worktrees" / name
     if os.path.lexists(wt_dir):
         raise WorktreeError(f"already exists: {wt_dir}")
+    if run_git(root, "show-ref", "--verify", "-q", f"refs/heads/{branch}", check=False).returncode == 0:
+        raise WorktreeError(f"branch already exists: {branch}")
+    result.update(trunk=trunk, sync="local")
+    if ns.sync:
+        sync_branch(root, trunk)
     ensure_worktrees_ignored(root, common_git)
-    run_git(root, "worktree", "add", str(wt_dir), "-b", branch, trunk)
+    base = run_git(root, "rev-parse", "--verify", f"refs/heads/{trunk}").stdout.strip()
+    run_git(root, "worktree", "add", str(wt_dir), "-b", branch, base)
+    result.update(path=wt_dir.as_posix(), branch=branch, base=base)
+    run_git(root, "config", f"branch.{branch}.agentScaffoldBase", base)
     run_git(root, "config", f"branch.{branch}.agentScaffoldTrunk", trunk)
     share_dirs(root, common_git, wt_dir)
-    wt_posix = wt_dir.as_posix()
-    root_posix = root.as_posix()
-    log(f"ready: {wt_posix}  (branch {branch} <- {trunk} tip)")
-    log("when done, leave it before cleanup:")
-    log(f'  cd "{root_posix}" && python "{root_posix}/.agents/tools/worktree.py" done --dir "{wt_posix}" --trunk "{trunk}"')
     return 0
 
 
@@ -556,12 +601,7 @@ def cmd_release(root: Path, common_git: Path, args: Sequence[str]) -> int:
     ensure_worktrees_ignored(root, common_git)
     run_git(root, "worktree", "add", "--detach", str(wt_dir), commit)
     share_dirs(root, common_git, wt_dir)
-    wt_posix = wt_dir.as_posix()
-    root_posix = root.as_posix()
-    log(
-        f'ready: {wt_posix}  (detached @ {ref}) -- when packaging is done: '
-        f'cd "{root_posix}" && python "{root_posix}/.agents/tools/worktree.py" done --dir "{wt_posix}"'
-    )
+    result.update(path=wt_dir.as_posix(), detached=commit)
     return 0
 
 
@@ -621,7 +661,9 @@ def cmd_done(root: Path, common_canon: str, args: Sequence[str], caller: str) ->
     push = not ns.no_push
     keep_branch = ns.keep_branch
     retry_config()
+    result.update(merged=False, pushed=False, cleaned=False)
     wt = validate_linked_worktree(root, common_canon, ns.wt, caller, "done")
+    result["path"] = wt
     dirty = run_git(Path(wt), "status", "--porcelain").stdout.strip()
     if dirty:
         preview = "\n".join(run_git(Path(wt), "status", "--short").stdout.splitlines()[:10])
@@ -654,37 +696,46 @@ def cmd_done(root: Path, common_canon: str, args: Sequence[str], caller: str) ->
     if run_git(trunk_dir, "status", "--porcelain").stdout.strip():
         raise WorktreeError(f"trunk worktree {trunk_dir} is dirty, tidy it first")
 
+    result.update(branch=branch, trunk=trunk)
+    start = run_git(trunk_dir, "rev-parse", "HEAD").stdout.strip()
+    task = run_git(Path(wt), "rev-parse", "HEAD").stdout.strip()
+    merge_key = f"branch.{branch}.agentScaffoldMerge"
+    if push:
+        remote, destination, upstream = tracked_remote(root, trunk)
+        base = run_git(root, "config", "--get", f"branch.{branch}.agentScaffoldBase", check=False).stdout.strip()
+        previous = run_git(root, "config", "--get", merge_key, check=False).stdout.strip()
+        if start != upstream and (start != previous or run_git(root, "merge-base", "--is-ancestor", upstream, start, check=False).returncode):
+            raise WorktreeError(f"{trunk} has unpublished changes or moved upstream. Review and reconcile separately.")
+        if base and run_git(root, "merge-base", "--is-ancestor", base, upstream, check=False).returncode:
+            raise WorktreeError("task base includes unpublished commits. Review their delivery separately.")
+    if run_git(trunk_dir, "rev-parse", "HEAD").stdout.strip() != start:
+        raise WorktreeError("trunk moved during preflight")
     os.chdir(str(trunk_dir))
-    if run_git(trunk_dir, "merge-base", "--is-ancestor", branch, trunk, check=False).returncode == 0:
+    if run_git(trunk_dir, "merge-base", "--is-ancestor", task, start, check=False).returncode == 0:
         log(f"{branch} has zero new commits over {trunk} — skipping merge, just cleaning up")
     else:
         merge_msg = message or f"Merge branch '{branch}'"
-        run_git(trunk_dir, "merge", "--no-ff", branch, "-m", merge_msg)
+        run_git(trunk_dir, "merge", "--no-ff", task, "-m", merge_msg)
         head_short = run_git(trunk_dir, "rev-parse", "--short", "HEAD").stdout.strip()
         log(f"merged -> {trunk} @ {head_short}")
 
+    merged = run_git(trunk_dir, "rev-parse", "HEAD").stdout.strip()
+    result.update(merged=True, revision=merged)
+    if merged != start:
+        parents = run_git(trunk_dir, "show", "-s", "--format=%P", merged).stdout.split()
+        if parents != [start, task]:
+            raise WorktreeError("unexpected merge parents. Inspect trunk before pushing")
+        run_git(root, "config", merge_key, merged)
     if push:
-        remote = (
-            run_git(trunk_dir, "config", "--get", f"branch.{trunk}.remote", check=False).stdout.strip()
-            or "origin"
-        )
-        res = run_git(trunk_dir, "push", remote, trunk, check=False)
-        if res.returncode != 0:
-            keep_flag = " --keep-branch" if keep_branch else ""
-            pd_posix = trunk_dir.as_posix()
-            detail = (res.stderr.strip() or res.stdout.strip())
-            detail_line = f"\nGit output: {detail}" if detail else ""
-            raise WorktreeError(
-                f"push failed (remote moved, auth, or hook rejected); worktree and branch kept.{detail_line}\n"
-                f"Resolve {remote}/{trunk} in the trunk worktree, then retry:\n"
-                f'  git -C "{pd_posix}" fetch {remote}\n'
-                f'  git -C "{pd_posix}" merge {remote}/{trunk}\n'
-                f'  python "{pd_posix}/.agents/tools/worktree.py" done --dir "{wt}" --trunk "{trunk}"{keep_flag}\n'
-                "Never force-push from here -- that is the user's call."
-            )
-        log(f"pushed {trunk} -> {remote}")
-    else:
-        log(f"not pushed (--no-push); remember to push {trunk} later")
+        if run_git(Path(wt), "rev-parse", "HEAD").stdout.strip() != task:
+            raise WorktreeError("task moved after merge. Review the new commits before pushing")
+        if upstream != merged:
+            res = run_git(trunk_dir, "push", "--", remote, f"{merged}:{destination}", check=False)
+            if res.returncode:
+                raise WorktreeError(f"push failed. Worktree and branch retained. Check {remote}/{destination} before retrying.")
+        result.update(pushed=True, remote=remote)
+    if run_git(Path(wt), "rev-parse", "HEAD").stdout.strip() != task:
+        raise WorktreeError("task moved during delivery. Inspect new commits before cleanup")
 
     rc = remove_registered_worktree(root, wt, caller)
     if rc != 0:
@@ -692,13 +743,13 @@ def cmd_done(root: Path, common_canon: str, args: Sequence[str], caller: str) ->
     if not keep_branch:
         del_res = run_git(trunk_dir, "branch", "-d", branch, check=False)
         if del_res.returncode != 0:
-            log(f"WARN: branch {branch} not fully merged into {trunk} - kept; delete: git branch -D {branch}")
+            log(f"WARN: branch {branch} retained. Inspect its merge state before deletion.")
     run_git(root, "worktree", "prune")
     log(f"done. worktree registration and directory removed: {wt}")
     return 0
 
 
-def main(argv: Sequence[str]) -> int:
+def dispatch(argv: Sequence[str]) -> int:
     for stream in (sys.stdout, sys.stderr):
         reconfigure = getattr(stream, "reconfigure", None)
         if callable(reconfigure):
@@ -738,13 +789,37 @@ def main(argv: Sequence[str]) -> int:
         return cmd_cleanup(root, rest, caller)
     if rest:
         raise WorktreeError("list accepts no arguments")
-    print(run_git(root, "worktree", "list").stdout, end="")
+    result["worktrees"] = [{"path": path, "branch": branch, "bare": bare} for path, branch, bare in registered_worktrees(root)]
     return 0
 
 
-if __name__ == "__main__":
+def main(argv: Sequence[str]) -> int:
+    human, verbose = "--human" in argv, "--verbose" in argv
+    args = [x for x in argv if x not in ("--human", "--verbose")]
+    if not args or args[0] in ("--help", "-h") or args[1:] in (["--help"], ["-h"]):
+        return dispatch(args)
+    result.clear()
+    messages.clear()
+    result["mode"] = args[0]
     try:
-        raise SystemExit(main(sys.argv[1:]))
-    except WorktreeError as exc:
-        print(f"[worktree] ABORT: {exc}", file=sys.stderr)
-        raise SystemExit(exc.code)
+        rc = dispatch(args)
+    except (WorktreeError, OSError) as exc:
+        result["error"] = str(exc)
+        rc = getattr(exc, "code", 2)
+    result["ok"] = rc == 0
+    if rc == 3:
+        result.update(reason="cleanup_pending", next="Inspect residual files and release locks before cleanup.")
+    if rc == 0 and args[0] in ("remove", "done", "cleanup"):
+        result["cleaned"] = True
+    if messages and (verbose or rc):
+        result["details"] = messages
+    if human:
+        for key, value in result.items():
+            print(f"{key}: {value}")
+    else:
+        print(json.dumps(result, separators=(",", ":"), ensure_ascii=False))
+    return rc
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

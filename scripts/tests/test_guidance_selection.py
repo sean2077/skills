@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Feature selection and one-shot v1 -> v2 migration tests on real Git repos."""
+"""Feature switches and content protection tests on real Git repos."""
 from __future__ import annotations
 
 import json
@@ -17,9 +17,9 @@ INSTALLER = ROOT / "skills/agent-scaffold/agent-scaffold.sh"
 CORE = ROOT / "skills/agent-scaffold/scripts/harness-core.py"
 
 
-class V2SelectionAndMigrationTests(unittest.TestCase):
+class SelectionTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix="scaffold-v2-migrate-")
+        self.temp = tempfile.TemporaryDirectory(prefix="scaffold-settings-")
         self.addCleanup(self.temp.cleanup)
         self.repo = Path(self.temp.name).resolve() / "target repo"
         self.repo.mkdir()
@@ -81,368 +81,124 @@ class V2SelectionAndMigrationTests(unittest.TestCase):
         self.assertEqual(cp.returncode, expected, cp.stdout + cp.stderr)
         return cp
 
-    def seed_v1_scaffold(self, *, header: str, include_release: bool = True, scaffold_json: str | None = None):
-        self.write(
-            "AGENTS.md",
-            f"# Project Header\n\n{header}\n## Agent Harness\nLegacy v1 body\n<!-- agent-scaffold:end -->\n",
-        )
-        (self.repo / "CLAUDE.md").symlink_to("AGENTS.md")
-        # All retired v1 runtime & convention files
-        for rel in (
-            ".agents/relink-skills.sh",
-            ".agents/symlink-manager.py",
-            ".agents/tools/worktree.sh",
-            ".agents/tools/hooks/hook-paths.py",
-            ".agents/tools/hooks/hook-common.sh",
-            ".agents/tools/hooks/hook-launcher.sh",
-            ".agents/tools/hooks/trunk_edit_guard.sh",
-            ".agents/tools/hooks/authority_doc_budget.sh",
-            ".agents/tools/generate-subagents.py",
-            ".agents/conventions/docs.md",
-            ".agents/conventions/docs-reorganization.md",
-            ".agents/conventions/tools.md",
-            ".agents/conventions/environment.md",
-            ".agents/conventions/testing.md",
-            ".agents/conventions/specs.md",
-            ".agents/conventions/terminology.md",
-            ".agents/conventions/git.md",
-            ".agents/conventions/NOTICE.md",
-        ):
-            self.write(rel, f"# legacy v1 {rel}\n")
-        if include_release:
-            for rel in (
-                ".agents/tools/release/README.md",
-                ".agents/tools/release/release-plan.py",
-                ".agents/tools/release/extract-changelog.py",
-            ):
-                self.write(rel, f"# legacy v1 {rel}\n")
-        if scaffold_json is not None:
-            self.write(".agents/scaffold.json", scaffold_json)
-        # Legacy v1 hook configs with custom user hooks mixed in
-        self.write(
-            ".claude/settings.json",
-            json.dumps(
-                {
-                    "hooks": {
-                        "PreToolUse": [
-                            {
-                                "matcher": "Edit|MultiEdit|Write|NotebookEdit",
-                                "hooks": [
-                                    {
-                                        "type": "command",
-                                        "command": 'python -X utf8 "${CLAUDE_PROJECT_DIR}/.agents/tools/hooks/hook-paths.py" --guard',
-                                        "timeout": 30,
-                                    },
-                                    {"type": "command", "command": "echo keep-claude-user-hook", "timeout": 10},
-                                ],
-                            }
-                        ],
-                        "PostToolUse": [
-                            {
-                                "matcher": "Edit|MultiEdit|Write",
-                                "hooks": [
-                                    {
-                                        "type": "command",
-                                        "command": 'python -X utf8 "${CLAUDE_PROJECT_DIR}/.agents/tools/hooks/hook-paths.py" --budget',
-                                        "timeout": 30,
-                                    }
-                                ],
-                            }
-                        ],
-                    }
-                },
-                indent=2,
-            )
-            + "\n",
-        )
-        self.write(
-            ".codex/hooks.json",
-            json.dumps(
-                {
-                    "hooks": {
-                        "PreToolUse": [
-                            {
-                                "matcher": "Edit|Write|apply_patch",
-                                "hooks": [
-                                    {
-                                        "type": "command",
-                                        "command": "python -X utf8 .agents/tools/hooks/hook-paths.py --guard",
-                                        "statusMessage": "Checking worktree policy",
-                                        "timeout": 30,
-                                    }
-                                ],
-                            }
-                        ],
-                        "PostToolUse": [
-                            {
-                                "matcher": "Edit|Write|apply_patch",
-                                "hooks": [
-                                    {
-                                        "type": "command",
-                                        "command": "python -X utf8 .agents/tools/hooks/hook-paths.py --budget",
-                                        "statusMessage": "Checking AGENTS.md budget",
-                                        "timeout": 30,
-                                    },
-                                    {"type": "command", "command": "echo keep-codex-user-hook", "timeout": 10},
-                                ],
-                            }
-                        ],
-                    }
-                },
-                indent=2,
-            )
-            + "\n",
-        )
-        self.write(
-            ".gitignore",
-            "user-ignore/\n.worktrees/\n.claude/settings.local.json\n.claude/allow-trunk-edit\n.agent-scaffold-symlink-*/\n",
-        )
-        self.write(
-            ".gitattributes",
-            "# agent-scaffold:line-endings:start\n* text=auto eol=lf\n# agent-scaffold:line-endings:end\n"
-            "*.custom binary\n"
-            ".agents/tools/*.sh text eol=lf\n"
-            ".agents/tools/hooks/*.sh text eol=lf\n"
-            ".agents/tools/hooks/*.py text eol=lf\n"
-            ".agents/relink-skills.sh text eol=lf\n"
-            ".agents/*.py text eol=lf\n",
-        )
+    def report(self, *args, expected=0):
+        cp = self.run_cli(*args, expected=expected)
+        self.assertEqual(len(cp.stdout.splitlines()), 1)
+        return json.loads(cp.stdout)
 
-    def test_fresh_defaults_install_conventions_without_release_or_prompt(self):
-        self.run_cli("apply")
-        self.assertTrue((self.repo / ".agents/tools/hooks.py").is_file())
-        self.assertTrue((self.repo / ".agents/tools/worktree.py").is_file())
-        self.assertTrue((self.repo / ".agents/tools/relink-skills.py").is_file())
-        self.assertTrue((self.repo / ".agents/conventions/docs.md").is_file())
-        self.assertTrue((self.repo / ".agents/conventions/tools-and-env.md").is_file())
+    def test_all_switches_with_repeated_upgrade_and_verify(self):
+        import itertools
+        self.write("AGENTS.md", "# Owner\n\nUse our runner.\n")
+        self.assertTrue(self.report("apply")["verified"])
+        self.assertFalse((self.repo / ".editorconfig").exists())
+        self.assertNotIn("* text=auto", (self.repo / ".gitattributes").read_text())
+        for worktree, guides, release in itertools.product([False, True], repeat=3):
+            with self.subTest(worktree=worktree, guides=guides, release=release):
+                switches = [("--" if enabled else "--no-") + key for key, enabled in
+                            zip(("worktree", "conventions", "release"), (worktree, guides, release))]
+                result = self.report("upgrade", *switches)
+                self.assertTrue(result["verified"])
+                report = self.report("verify", "--verbose")
+                self.assertEqual([report[k] for k in ("worktree", "conventions", "release")], [worktree, guides, release])
+                block = (self.repo / "AGENTS.md").read_text(encoding="utf-8")
+                self.assertTrue(block.startswith("# Owner\n\nUse our runner.\n"))
+                for path, enabled in ((".agents/tools/worktree.py", worktree),
+                                      (".agents/conventions/docs.md", guides),
+                                      (".agents/conventions/cli-design.md", guides),
+                                      (".agents/tools/release/README.md", release),
+                                      (".agents/README.md", True)):
+                    self.assertEqual((self.repo / path).is_file(), enabled)
+                    self.assertEqual(path in block, enabled)
+                for path in (".claude/settings.json", ".codex/hooks.json"):
+                    config = (self.repo / path).read_text()
+                    self.assertEqual("--guard" in config, worktree)
+                    self.assertNotIn("--budget", config)
+                self.assertEqual("Regression tests" in block, guides)
+                self.assertEqual(self.report("plan")["action"], "none")
+                self.assertNotIn("changes", self.report("upgrade"))
+
+    def test_modified_retirements_and_symlinks_block_before_writes(self):
+        self.report("apply")
+        block = (self.repo / "AGENTS.md").read_bytes()
+        custom = self.write(".agents/conventions/git.md", "my own rules\n")
+        self.assertEqual(self.report("plan", expected=1)["action"], "resolve")
+        self.report("upgrade", "--release", expected=2)
+        self.assertEqual(custom.read_text(), "my own rules\n")
+        custom.unlink()
+        custom.symlink_to(self.repo / "README.md")
+        self.report("upgrade", "--release", expected=2)
+        self.assertTrue(custom.is_symlink())
+        self.assertEqual((self.repo / "AGENTS.md").read_bytes(), block)
         self.assertFalse((self.repo / ".agents/tools/release").exists())
-        verify = json.loads(self.run_cli("verify", "--json").stdout)
-        self.assertTrue(verify["ok"])
-        self.assertEqual((verify["profile"], verify["conventions"], verify["release"]), ("default", True, False))
 
-    def test_one_shot_v1_to_v2_migration_full_domains(self):
-        self.seed_v1_scaffold(
-            header="<!-- agent-scaffold:start (managed; edit outside) profile=default domains=docs,tools,testing,specs,terminology,git,release,environment -->"
-        )
-        plan = json.loads(self.run_cli("plan", "--json").stdout)
-        self.assertTrue(plan["ok"])
-        self.assertEqual(plan["apply_mode"], "upgrade")
-        self.assertEqual((plan["profile"], plan["conventions"], plan["release"]), ("default", True, True))
-        # Plain apply refuses unmigrated v1 scaffold
-        self.run_cli("apply", expected=2)
+    def test_customized_disabled_guide_is_preserved(self):
+        self.report("apply")
+        custom = self.write(".agents/conventions/docs.md", "Local guidance\n")
+        self.report("upgrade", "--no-conventions", expected=2)
+        self.assertEqual(custom.read_text(), "Local guidance\n")
 
-        # Single upgrade migrates everything cleanly
-        self.run_cli("upgrade")
-        for retired in (
-            ".agents/relink-skills.sh",
-            ".agents/symlink-manager.py",
-            ".agents/tools/worktree.sh",
-            ".agents/tools/hooks",
-            ".agents/conventions/docs-reorganization.md",
-            ".agents/conventions/tools.md",
-            ".agents/conventions/environment.md",
-        ):
-            self.assertFalse((self.repo / retired).exists(), f"retired path lingered: {retired}")
-        self.assertTrue((self.repo / ".agents/tools/hooks.py").is_file())
-        self.assertTrue((self.repo / ".agents/tools/worktree.py").is_file())
-        self.assertTrue((self.repo / ".agents/tools/relink-skills.py").is_file())
-        self.assertTrue((self.repo / ".agents/tools/release/reference.md").is_file())
-        self.assertTrue((self.repo / ".agents/conventions/tools-and-env.md").is_file())
-
-        # Project prose, user hooks, and project .gitattributes/.gitignore rules survive
-        agents_text = (self.repo / "AGENTS.md").read_text(encoding="utf-8")
-        self.assertTrue(agents_text.startswith("# Project Header\n"))
-        self.assertIn("profile=default conventions=on release=on", agents_text)
-        claude_cfg = json.loads((self.repo / ".claude/settings.json").read_text(encoding="utf-8"))
-        codex_cfg = json.loads((self.repo / ".codex/hooks.json").read_text(encoding="utf-8"))
-        self.assertIn("echo keep-claude-user-hook", json.dumps(claude_cfg))
-        self.assertIn("echo keep-codex-user-hook", json.dumps(codex_cfg))
-        self.assertNotIn("hook-paths.py", json.dumps(claude_cfg))
-        self.assertNotIn("hook-paths.py", json.dumps(codex_cfg))
-        gitattr = (self.repo / ".gitattributes").read_text(encoding="utf-8")
-        self.assertIn("*.custom binary", gitattr)
-        self.assertNotIn(".agents/tools/*.sh", gitattr)
-        gitignore = (self.repo / ".gitignore").read_text(encoding="utf-8")
-        self.assertIn("user-ignore/", gitignore)
-        self.assertNotIn(".agent-scaffold-symlink-*/", gitignore)
-
-        verify = json.loads(self.run_cli("verify", "--json").stdout)
-        self.assertTrue(verify["ok"], verify)
-
-    def test_verify_rejects_retired_lines_and_upgrade_preserves_project_rules(self):
-        self.run_cli("apply")
-        retired = {
-            ".gitignore": (".agent-scaffold-symlink-*/", "user-ignore/"),
-            ".gitattributes": (".agents/tools/*.sh text eol=lf", "*.custom binary"),
-        }
-        for path, (obsolete, custom) in retired.items():
-            with (self.repo / path).open("ab") as handle:
-                handle.write(f"{obsolete}\n{custom}\n".encode("utf-8"))
-
-        plan = json.loads(self.run_cli("plan", "--json").stdout)
-        self.assertTrue(plan["ok"], plan)
-        self.assertEqual(plan["apply_mode"], "upgrade")
-        before = {path: (self.repo / path).read_bytes() for path in retired}
-        verify = json.loads(self.run_cli("verify", "--json", expected=1).stdout)
-        self.assertFalse(verify["ok"], verify)
-        failures = {check["id"]: check for check in verify["checks"] if check["status"] == "fail"}
-        for path in retired:
-            self.assertEqual(failures[f"retired-lines.{path}"]["path"], path)
-            self.assertEqual((self.repo / path).read_bytes(), before[path])
-
-        self.run_cli("upgrade")
-        for path, (obsolete, custom) in retired.items():
-            lines = (self.repo / path).read_text(encoding="utf-8").splitlines()
-            self.assertNotIn(obsolete, lines)
-            self.assertIn(custom, lines)
-        verify = json.loads(self.run_cli("verify", "--json").stdout)
-        self.assertTrue(verify["ok"], verify)
-
-    def test_v1_domains_none_and_legacy_scaffold_json_migration(self):
-        self.seed_v1_scaffold(
-            header="<!-- agent-scaffold:start (managed; edit outside) profile=light -->",
-            include_release=False,
-            scaffold_json=json.dumps({"schema_version": 1, "domains": []}) + "\n",
-        )
-        self.run_cli("upgrade")
-        self.assertFalse((self.repo / ".agents/scaffold.json").exists())
-        self.assertFalse((self.repo / ".agents/conventions").exists())
-        self.assertFalse((self.repo / ".agents/tools/worktree.py").exists())
-        verify = json.loads(self.run_cli("verify", "--json").stdout)
-        self.assertTrue(verify["ok"], verify)
-        self.assertEqual((verify["profile"], verify["conventions"], verify["release"]), ("light", False, False))
-
-    def test_corrupt_scaffold_json_fails_closed(self):
-        self.seed_v1_scaffold(
-            header="<!-- agent-scaffold:start (managed; edit outside) profile=default -->",
-            scaffold_json='{"domains": ["docs"], "domains": ["git"]}\n',
-        )
-        self.run_cli("plan", expected=2)
-        self.run_cli("upgrade", expected=2)
-
-    def test_upgrade_refuses_to_delete_symlinked_retired_file(self):
-        self.seed_v1_scaffold(
-            header="<!-- agent-scaffold:start (managed; edit outside) profile=default domains=docs -->",
-            include_release=False,
-        )
-        outside = Path(self.temp.name) / "external.sh"
-        outside.write_text("keep\n", encoding="utf-8")
-        retired = self.repo / ".agents/relink-skills.sh"
-        retired.unlink()
-        retired.symlink_to(outside)
-        plan = json.loads(self.run_cli("plan", "--json").stdout)
-        self.assertFalse(plan["ok"])
-        self.run_cli("upgrade", expected=2)
-        self.assertEqual(outside.read_text(encoding="utf-8"), "keep\n")
-
-    def test_feature_and_profile_downgrade_cleans_deactivated_files(self):
-        self.run_cli("apply", "--release")
-        self.assertTrue((self.repo / ".agents/tools/worktree.py").is_file())
-        self.assertTrue((self.repo / ".agents/tools/release/release-plan.py").is_file())
-        self.assertTrue((self.repo / ".agents/conventions/docs.md").is_file())
-
-        self.run_cli("upgrade", "--profile", "light", "--no-release", "--no-conventions")
-        self.assertFalse((self.repo / ".agents/tools/worktree.py").exists())
-        self.assertFalse((self.repo / ".agents/tools/release").exists())
-        self.assertFalse((self.repo / ".agents/conventions").exists())
-        verify = json.loads(self.run_cli("verify", "--json").stdout)
-        self.assertTrue(verify["ok"], verify)
-        self.assertEqual((verify["profile"], verify["conventions"], verify["release"]), ("light", False, False))
-
-    def test_corrupt_scaffold_json_emits_valid_json_on_plan_and_verify(self):
-        self.seed_v1_scaffold(
-            header="<!-- agent-scaffold:start (managed; edit outside) profile=default -->",
-            scaffold_json='{"domains": ["docs"], "domains": ["git"]}\n',
-        )
-        for mode in ("plan", "verify"):
-            cp = self.run_cli(mode, "--json", expected=2)
-            rep = json.loads(cp.stdout)
-            self.assertFalse(rep["ok"])
-            self.assertEqual(rep["checks"][0]["id"], "contract.settings")
-
-    def test_symlink_boundaries_block_hooks_release_gitignore_and_dangling_gitattributes(self):
-        outside_dir = Path(self.temp.name).resolve() / "outside-dir"
-        outside_dir.mkdir()
-        outside_file = outside_dir / "keep.txt"
-        outside_file.write_text("keep\n", encoding="utf-8")
-
-        # Symlinked .agents/tools/release -> outside_dir
-        (self.repo / ".agents/tools").mkdir(parents=True)
-        (self.repo / ".agents/tools/release").symlink_to(outside_dir, target_is_directory=True)
-        self.run_cli("apply", "--release", expected=2)
-        self.assertFalse((outside_dir / "release-plan.py").exists())
-        (self.repo / ".agents/tools/release").unlink() if not os.name == "nt" else os.rmdir(self.repo / ".agents/tools/release")
-
-        # Symlinked .agents/tools/hooks -> outside_dir (must not unlink outside_dir files on upgrade)
-        (outside_dir / "hook-paths.py").write_text("keep\n", encoding="utf-8")
-        (self.repo / ".agents/tools/hooks").symlink_to(outside_dir, target_is_directory=True)
-        self.run_cli("upgrade", expected=2)
-        self.assertTrue((outside_dir / "hook-paths.py").is_file())
-        (self.repo / ".agents/tools/hooks").unlink() if not os.name == "nt" else os.rmdir(self.repo / ".agents/tools/hooks")
-
-        # Symlinked .gitignore rejected
-        (self.repo / ".gitignore").symlink_to(outside_file)
-        self.run_cli("apply", expected=2)
-        self.assertEqual(outside_file.read_text(encoding="utf-8"), "keep\n")
-        (self.repo / ".gitignore").unlink()
-
-        # Dangling .gitattributes rejected
-        (self.repo / ".gitattributes").symlink_to(outside_dir / "missing.attr")
-        self.run_cli("apply", expected=2)
-        self.assertFalse((outside_dir / "missing.attr").exists())
-
-    def test_malformed_claude_md_adoption_never_unlinks_claude_md(self):
-        bad_claude = "# Prose\n<!-- agent-scaffold:start -->\nunclosed\n"
-        self.write("CLAUDE.md", bad_claude)
-        self.run_cli("apply", expected=2)
-        self.assertTrue((self.repo / "CLAUDE.md").is_file())
-        self.assertFalse((self.repo / "CLAUDE.md").is_symlink())
-        self.assertEqual((self.repo / "CLAUDE.md").read_text(encoding="utf-8"), bad_claude)
+    def test_old_inputs_not_supported(self):
+        for arg in ("--json", "--profile=light", "--domains=none"):
+            self.report("apply", arg, expected=2)
+        self.write(".agents/scaffold.json", "{}")
+        self.report("upgrade", expected=2)
         self.assertFalse((self.repo / "AGENTS.md").exists())
 
-    def test_v1_claude_md_only_repo_migrates_preserving_settings_and_prose(self):
-        self.write(
-            "CLAUDE.md",
-            "# Claude Only\n\n<!-- agent-scaffold:start (managed; edit outside) profile=light domains=release -->\n"
-            "## Agent Harness\nLegacy\n<!-- agent-scaffold:end -->\n",
-        )
-        self.run_cli("upgrade")
-        self.assertTrue((self.repo / "CLAUDE.md").is_symlink())
-        agents = (self.repo / "AGENTS.md").read_text(encoding="utf-8")
-        self.assertIn("# Claude Only", agents)
-        self.assertIn("profile=light conventions=off release=on", agents)
-        self.assertTrue((self.repo / ".agents/tools/release/release-plan.py").is_file())
-        self.assertFalse((self.repo / ".agents/conventions").exists())
-        self.assertFalse((self.repo / ".agents/tools/worktree.py").exists())
+    def test_oversize_warnings_do_not_block(self):
+        self.write("AGENTS.md", "x" * 8100)
+        self.write("nested/AGENTS.md", "字" * 4001)
+        self.write("exact/AGENTS.md", "x" * 4000)
+        self.write("lines/AGENTS.md", "\n" * 1000)
+        report = self.report("apply")
+        self.assertTrue(report["ok"])
+        self.assertEqual([w["limit"] for w in report["warnings"]], [8000, 4000])
+        self.assertEqual(report["warnings"][1]["total"], 4001)
+        self.assertGreater(report["warnings"][0]["managed"], 0)
+        self.assertEqual(self.report("verify")["warnings"], report["warnings"])
 
-    def test_directory_at_retired_path_refused_and_user_paths_hook_preserved(self):
-        self.seed_v1_scaffold(
-            header="<!-- agent-scaffold:start (managed; edit outside) profile=default domains=docs -->",
-            include_release=False,
-        )
-        # Add a user PostToolUse hook calling hooks.py --paths
-        cfg_path = self.repo / ".claude/settings.json"
-        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-        cfg["hooks"]["PostToolUse"][0]["hooks"].append(
-            {"type": "command", "command": "python -X utf8 .agents/tools/hooks.py --paths | xargs prettier -w", "timeout": 30}
-        )
-        cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    def test_host_only_agents_survive_but_collisions_fail(self):
+        own = self.write(".claude/agents/tool.md", "---\n# host syntax\nname: tool\n---\nHost only.\n")
+        original = own.read_bytes()
+        self.report("apply")
+        self.report("upgrade")
+        self.assertEqual(self.report("plan")["action"], "none")
+        self.assertFalse((self.repo / ".codex/agents/tool.toml").exists())
+        self.assertFalse((self.repo / ".agents/subagents/tool").exists())
+        self.write(".agents/subagents/tool/metadata.json", '{"name":"tool","description":"x"}')
+        self.write(".agents/subagents/tool/instructions.md", "Shared.\n")
+        self.report("upgrade", expected=2)
+        self.assertEqual(own.read_bytes(), original)
 
-        # Replace retired worktree.sh with a directory containing user content
-        wt_sh = self.repo / ".agents/tools/worktree.sh"
-        wt_sh.unlink()
-        wt_sh.mkdir()
-        (wt_sh / "keep.txt").write_text("user\n", encoding="utf-8")
-        plan = json.loads(self.run_cli("plan", "--json").stdout)
-        self.assertFalse(plan["ok"])
-        self.run_cli("upgrade", expected=2)
-        self.assertTrue((wt_sh / "keep.txt").is_file())
+    def test_maintenance_route_is_required_and_project_owned(self):
+        self.report("apply")
+        page = self.write(".agents/README.md", "# Custom help\n")
+        self.report("upgrade")
+        self.assertEqual(page.read_text(), "# Custom help\n")
+        page.unlink()
+        self.assertEqual(self.report("verify", expected=1)["errors"][0]["path"], ".agents/README.md")
+        self.report("upgrade")
+        self.assertTrue(page.is_file())
 
-        # Remove directory and upgrade cleanly -> user --paths hook survives!
-        shutil.rmtree(wt_sh)
-        self.run_cli("upgrade")
-        upgraded = cfg_path.read_text(encoding="utf-8")
-        self.assertIn("hooks.py --paths | xargs prettier -w", upgraded)
+    def test_hook_interpreter_failure_precedes_any_write(self):
+        from unittest.mock import patch
+        import runpy
+        core = runpy.run_path(str(CORE))
+        target = self.repo / "AGENTS.md"
+        unavailable = dict(id="prerequisite.hook-python", status="fail", path="python", fix="repair PATH")
+        with patch.dict(core["build_plan"].__globals__, {"hook_python_check": lambda: unavailable}):
+            with self.assertRaisesRegex(core["CoreError"], "repair PATH"):
+                core["apply_harness"](self.repo, core["Settings"](True, True, False), core["load_manifest"](), "apply")
+            self.assertFalse(target.exists())
+            core["apply_harness"](self.repo, core["Settings"](False, True, False), core["load_manifest"](), "apply")
+            self.assertTrue(target.exists())
+
+    def test_plan_detects_projection_only_changes(self):
+        self.report("apply")
+        self.write(".agents/skills/foo/SKILL.md", "# foo\n")
+        self.assertNotEqual(self.report("plan")["action"], "none")
+        self.report("upgrade")
+        self.assertTrue((self.repo / ".claude/skills/foo").is_symlink())
+        self.assertEqual(self.report("plan")["action"], "none")
 
 
 if __name__ == "__main__":

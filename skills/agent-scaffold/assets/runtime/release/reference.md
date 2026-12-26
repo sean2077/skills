@@ -1,6 +1,6 @@
 # Release reference (on-demand)
 
-Read only the section needed for version-file synchronization, prerelease promotion, or changelog-backed CI adoption.
+Read only the section needed for version-file synchronization, prerelease promotion, changelog-backed CI adoption or manual version calculation.
 
 ## Version-file sync
 
@@ -65,3 +65,15 @@ Adopt or change CI only with authorization, and land CI changes before pushing t
 4. After publishing, verify the published release tag, peeled commit, draft/prerelease flags, and body match the extracted notes.
 
 CI may invoke `.agents/tools/release/extract-changelog.py` directly or copy it into a repository-owned tool path if the project wants independent ownership.
+
+## Manual bump rules (fallback when analyzer does not apply)
+
+Check `git status --long --branch` (confirm clean + no active Git operation), verify HEAD history is not truncated at a shallow boundary, and rank HEAD-reachable tags by SemVer 2.0.0 precedence (never `git tag --sort=version:refname` or `sort -V`).
+
+| Signal in subjects or bodies (`<base>..HEAD`) | Bump |
+|---|---|
+| `!:` before subject colon or uppercase `BREAKING CHANGE:` / `BREAKING-CHANGE:` footer | MAJOR |
+| `feat:` / `feat(scope):` (case-insensitive type) | MINOR |
+| `fix:`, `perf:`, `refactor:`, `docs:`, `chore:`, `test:`, `build:`, `style:`, `ci:` | PATCH |
+
+Default to stable releases. Cut numbered prereleases only when requested: `-alpha.1` → `-beta.1` → `-rc.1` → final.

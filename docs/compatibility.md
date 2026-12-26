@@ -123,11 +123,7 @@ Installer target lists are discovery metadata, not certification. Upgrading the 
 
 ## Scaffold guidance scope
 
-Installer reports expose `scope: harness-assets` and `project_guidance: not-assessed`.
-Project guidance is authored/reconciled by the Agent during full initialization or upgrade,
-not inferred by the deterministic installer. Repository preservation tests and reference
-outcome actions do not certify live model adaptation, native discovery, or measured savings.
-This distinction does not change the host evidence dates above.
+Installation and upgrade verify assets. Inspect `--verbose` for individual checks. Guidance is authored by the Agent during setup and maintained where affected during upgrades. This distinction does not change the host evidence dates above.
 
 ## Maintenance trigger
 

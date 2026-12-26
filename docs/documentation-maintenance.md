@@ -2,7 +2,7 @@
 
 Keep durable facts in their authoritative home and maintain the routes readers use to find them. This page owns documentation practice, not a mandatory review workflow.
 
-Use the installed [documentation conventions](../.agents/conventions/docs.md) for daily edits, status/history boundaries, and restructuring/link audits. The sections below add this repository's owners and verification boundaries.
+Use the installed [documentation conventions](../.agents/conventions/docs.md) for formal records and restructuring/link audits. The sections below add this repository's owners and verification boundaries.
 
 ## Ownership
 

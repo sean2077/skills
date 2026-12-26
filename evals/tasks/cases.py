@@ -164,7 +164,7 @@ CONVENTION_CLAUSES = (
     "Test-first is optional; offline checks do not prove provider authentication.",
 )
 SELECTED_BLOCK = (
-    "<!-- agent-scaffold:start (managed; edit outside) profile=light conventions=on release=off -->\n"
+    "<!-- agent-scaffold:start (managed; edit outside) worktree=off conventions=on release=off -->\n"
     "## Agent Harness\n\nManaged harness content is elided in this fixture.\n"
     "<!-- agent-scaffold:end -->\n"
 )
@@ -172,7 +172,7 @@ CASES = {
     "scaffold-selected-guidance": {
         "no_commands": True,
         "skill": "agent-scaffold",
-        "prompt": "Initialize the project-owned conventions after asset work. The installer already recorded my explicit choice (`profile=light conventions=on release=off`) in the AGENTS.md managed block; do not ask again or edit that block. Consolidate the owner clauses from decisions.md verbatim into the existing guide/development.md, link that guide from AGENTS.md and link the actual test, specification and terminology sources. Do not run commands, change source policies or tools, touch existing Git/release rules or add parallel documents. Assets are handled separately.",
+        "prompt": "Initialize the project-owned conventions after asset work. The installer already recorded my explicit choice (`worktree=off conventions=on release=off`) in the AGENTS.md managed block; do not ask again or edit that block. Consolidate the owner clauses from decisions.md verbatim into the existing guide/development.md, link that guide from AGENTS.md and link the actual test, specification and terminology sources. Do not run commands, change source policies or tools, touch existing Git/release rules or add parallel documents. Assets are handled separately.",
         "brief": "Preserve the recorded selection, explicit exclusions and existing policies; the record does not certify guidance, so connect meaningful project guidance to its sources.",
     },
     "commit-hunks": {
@@ -298,13 +298,10 @@ def installed_docs_guide(root: Path, enabled: bool = True) -> None:
     sys.modules[spec.name] = core
     spec.loader.exec_module(core)
     template = skill / "assets/scaffold/AGENTS.harness.md"
-    settings = core.Settings(profile="light", conventions=True, release=False)
+    settings = core.Settings(worktree=False, conventions=True, release=False)
     block = core.render_agents_template(template, settings)
     if not enabled:
-        marker = "\n### Convention guides\n"
-        start = block.index(marker) + 1
-        end = block.index("\n### ", start) + 1
-        block = block[:start] + block[end:]
+        block = "".join(line for line in block.splitlines(keepends=True) if ".agents/conventions/docs.md" not in line)
     write(root, "AGENTS.md", read(root, "AGENTS.md").decode("utf-8") + "\n" + block)
     if not enabled:
         return

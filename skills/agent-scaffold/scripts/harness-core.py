@@ -1,14 +1,10 @@
 #!/usr/bin/env python
-"""Single-process engine for agent-scaffold v2: plan, apply, upgrade, verify, doctor.
-
-Handles fresh installation, incremental reconciliation, and one-shot migration
-from v1 scaffolds (retiring obsolete .sh/hook/convention files, migrating
-AGENTS.md headers and .agents/scaffold.json, and upgrading host hooks).
-"""
+"""Preflight, reconcile and verify a project Agent harness."""
 
 from __future__ import annotations
 
 import copy
+import hashlib
 import importlib.util
 import json
 import math
@@ -27,20 +23,13 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 SKILL_DIR = Path(__file__).resolve().parents[1]
 DEFAULT_MANIFEST = SKILL_DIR / "scripts" / "managed-assets.json"
 RELINK_TOOL = SKILL_DIR / "assets" / "runtime" / "relink-skills.py"
 SUBAGENT_GENERATOR = SKILL_DIR / "assets" / "runtime" / "generate-subagents.py"
-SUBAGENT_IMPORTER = SKILL_DIR / "scripts" / "import-subagents.py"
 
-PROFILES = ("default", "light")
-FEATURES = ("conventions", "release")
-LEGACY_DOMAINS = frozenset(
-    {"docs", "tools", "testing", "specs", "terminology", "git", "release", "environment"}
-)
-LEGACY_GUIDANCE_FILE = ".agents/scaffold.json"
-
+FEATURES = ("worktree", "conventions", "release")
 START_PREFIX = "<!-- agent-scaffold:start"
 END_MARKER = "<!-- agent-scaffold:end -->"
 WORKTREE_START = "<!-- agent-scaffold:worktree:start -->"
@@ -49,21 +38,11 @@ CONVENTIONS_START = "<!-- agent-scaffold:conventions:start -->"
 CONVENTIONS_END = "<!-- agent-scaffold:conventions:end -->"
 RELEASE_START = "<!-- agent-scaffold:release:start -->"
 RELEASE_END = "<!-- agent-scaffold:release:end -->"
-GUIDES_START = "<!-- agent-scaffold:guides:start -->"
-GUIDES_END = "<!-- agent-scaffold:guides:end -->"
 
 EOL_START = "# agent-scaffold:line-endings:start"
 EOL_END = "# agent-scaffold:line-endings:end"
 
 GIT_ENV_STRIP = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_PREFIX")
-_MANAGED_LEGACY_HOOK_RE = re.compile(
-    r"""(?:^|[\s"'=/])\.agents/tools/(?:hooks/)?(?:trunk_edit_guard\.sh|authority_doc_budget\.sh|hook-launcher\.sh)(?=$|[\s"'])""",
-    re.IGNORECASE,
-)
-_MANAGED_PY_HOOK_RE = re.compile(
-    r"""(?:^|[\s"'=/])\.agents/tools/(?:hooks/)?(?:hooks\.py|hook-paths\.py)(?=$|[\s"']).*\s--(?:guard|budget)(?=$|\s)""",
-    re.IGNORECASE,
-)
 REQUIRED_ASSETS = frozenset(
     {
         "contract.line-endings",
@@ -74,6 +53,7 @@ REQUIRED_ASSETS = frozenset(
         "runtime.hooks",
         "runtime.relink-skills",
         "runtime.subagent-generator",
+        "seed.harness-readme",
     }
 )
 INSTALL_DIRECTORIES = (
@@ -107,11 +87,9 @@ class CoreError(RuntimeError):
 
 @dataclass(frozen=True)
 class Settings:
-    profile: str
+    worktree: bool
     conventions: bool
     release: bool
-    migrated_from_v1: bool = False
-    legacy_record_present: bool = False
 
 
 def _load_module(name: str, path: Path) -> Any:
@@ -133,10 +111,6 @@ def _relink_mod() -> Any:
 
 def _subagent_mod() -> Any:
     return _load_module("agent_scaffold_subagent_gen", SUBAGENT_GENERATOR)
-
-
-def _importer_mod() -> Any:
-    return _load_module("agent_scaffold_subagent_import", SUBAGENT_IMPORTER)
 
 
 # ---------------------------------------------------------------------------
@@ -322,9 +296,6 @@ def load_manifest(manifest_path: Path = DEFAULT_MANIFEST) -> Dict[str, Any]:
         strategy = item.get("strategy")
         if strategy not in ALLOWED_STRATEGIES:
             raise CoreError(f"asset {asset_id}: unsupported strategy {strategy!r}")
-        profiles = item.get("profiles")
-        if not isinstance(profiles, list) or not profiles or not set(profiles) <= set(PROFILES):
-            raise CoreError(f"asset {asset_id}: invalid profiles {profiles!r}")
         feature = item.get("feature")
         if feature is not None and feature not in FEATURES:
             raise CoreError(f"asset {asset_id}: invalid feature {feature!r}")
@@ -337,11 +308,13 @@ def load_manifest(manifest_path: Path = DEFAULT_MANIFEST) -> Dict[str, Any]:
     if missing_required:
         raise CoreError(f"manifest missing required asset IDs: {missing_required}")
 
-    retired = data.get("retired_assets", [])
-    if not isinstance(retired, list):
-        raise CoreError("manifest retired_assets must be a list")
-    for rel in retired:
+    retired = data.get("retired_assets", {})
+    if not isinstance(retired, dict):
+        raise CoreError("retired assets must declare content digests")
+    for rel, digest in retired.items():
         _safe_relative(rel, "retired_assets")
+        if rel in seen_targets or not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
+            raise CoreError(f"invalid retired asset: {rel}")
 
     invariants = data.get("line_invariants", [])
     if not isinstance(invariants, list):
@@ -350,23 +323,12 @@ def load_manifest(manifest_path: Path = DEFAULT_MANIFEST) -> Dict[str, Any]:
         if not isinstance(entry, dict):
             raise CoreError("manifest line_invariants entries must be objects")
         _safe_relative(entry.get("target"), "line_invariant target")
-        profiles = entry.get("profiles")
-        if not isinstance(profiles, list) or not profiles or not set(profiles) <= set(PROFILES):
-            raise CoreError(f"line_invariant {entry.get('id')}: invalid profiles")
         feature = entry.get("feature")
         if feature is not None and feature not in FEATURES:
             raise CoreError(f"line_invariant {entry.get('id')}: invalid feature {feature!r}")
         lines = entry.get("lines")
         if not isinstance(lines, list) or not all(isinstance(line, str) and line for line in lines):
             raise CoreError(f"line_invariant {entry.get('id')}: lines must be non-empty strings")
-
-    retired_lines = data.get("retired_lines", {})
-    if not isinstance(retired_lines, dict):
-        raise CoreError("manifest retired_lines must be an object")
-    for target_rel, lines in retired_lines.items():
-        _safe_relative(target_rel, "retired_lines key")
-        if not isinstance(lines, list) or not all(isinstance(line, str) for line in lines):
-            raise CoreError(f"retired_lines[{target_rel}]: must be a list of strings")
 
     return data
 
@@ -379,13 +341,7 @@ def asset_by_id(manifest: Dict[str, Any], asset_id: str) -> Dict[str, Any]:
 
 
 def _feature_enabled(feature: Optional[str], settings: Settings) -> bool:
-    if feature is None:
-        return True
-    if feature == "conventions":
-        return settings.conventions
-    if feature == "release":
-        return settings.release
-    return False
+    return feature is None or getattr(settings, feature)
 
 
 def active_assets(
@@ -398,14 +354,13 @@ def active_assets(
     return [
         item
         for item in manifest["assets"]
-        if settings.profile in item["profiles"]
-        and _feature_enabled(item.get("feature"), settings)
+        if _feature_enabled(item.get("feature"), settings)
         and (allowed is None or item["strategy"] in allowed)
     ]
 
 
 def inactive_copy_targets(manifest: Dict[str, Any], settings: Settings) -> List[str]:
-    """Managed copy targets belonging to disabled profiles or features (cleaned on upgrade)."""
+    """Managed copy targets belonging to disabled features (cleaned on upgrade)."""
     active_targets = {item["target"] for item in active_assets(manifest, settings, strategies=("copy",))}
     return [
         item["target"]
@@ -418,12 +373,12 @@ def active_line_invariants(manifest: Dict[str, Any], settings: Settings) -> List
     return [
         entry
         for entry in manifest.get("line_invariants", [])
-        if settings.profile in entry["profiles"] and _feature_enabled(entry.get("feature"), settings)
+        if _feature_enabled(entry.get("feature"), settings)
     ]
 
 
 # ---------------------------------------------------------------------------
-# AGENTS.md Parsing, Settings Resolution & v1 -> v2 Migration
+# AGENTS.md Parsing, Settings Resolution
 # ---------------------------------------------------------------------------
 
 
@@ -477,169 +432,32 @@ def extract_managed_block(text: str) -> Optional[str]:
 
 
 def parse_managed_header(block: str) -> Dict[str, str]:
-    """Parse v2 (`profile=`, `conventions=`, `release=`) and v1 (`profile=`, `domains=`, 3-line) headers."""
-    lines = block.splitlines()
-    meta: Dict[str, str] = {}
-    if not lines:
-        return meta
-    opening = lines[0].strip()
-    if not opening.startswith(START_PREFIX) or not opening.endswith("-->"):
-        raise CoreError("AGENTS.md: malformed agent-scaffold:start opening comment")
-    inner = opening[len(START_PREFIX) : -len("-->")].strip()
-    inner = re.sub(r"^\([^)]*\)\s*", "", inner)
-    if inner:
-        for token in inner.split():
-            if "=" not in token:
-                raise CoreError(f"AGENTS.md: unexpected token {token!r} in agent-scaffold header")
-            key, val = token.split("=", 1)
-            if key not in ("profile", "conventions", "release", "domains") or not val:
-                raise CoreError(f"AGENTS.md: invalid header metadata {token!r}")
-            if key in meta:
-                raise CoreError(f"AGENTS.md: duplicate header key {key!r}")
-            meta[key] = val
-    # Legacy v1 3-line comment format
-    for line in lines[1:5]:
-        stripped = line.strip()
-        match = re.fullmatch(r"<!-- agent-scaffold:(profile|domains)=([^\s>]+) -->", stripped)
-        if match:
-            key, val = match.group(1), match.group(2)
-            if key in meta:
-                raise CoreError(f"AGENTS.md: duplicate header key {key!r}")
-            meta[key] = val
-    if "domains" in meta and ("conventions" in meta or "release" in meta):
-        raise CoreError("AGENTS.md: cannot mix v1 domains= with v2 conventions=/release= metadata")
-    return meta
-
-
-def _parse_legacy_domains_str(raw: str, source_label: str) -> Tuple[bool, bool]:
-    if raw == "none":
-        return False, False
-    if raw == "all":
-        return True, True
-    parts = [part.strip() for part in raw.split(",") if part.strip()]
-    unknown = sorted(set(parts) - LEGACY_DOMAINS)
-    if not parts or unknown:
-        raise CoreError(f"{source_label}: invalid legacy domains value {raw!r}")
-    return any(d != "release" for d in parts), ("release" in parts)
-
-
-def _load_legacy_scaffold_json(target: Path) -> Optional[Tuple[bool, bool]]:
-    relink = _relink_mod()
-    agents_dir = target / ".agents"
-    if os.path.lexists(agents_dir):
-        try:
-            relink.require_real_directory(agents_dir)
-        except relink.ContractError as exc:
-            raise CoreError(str(exc)) from exc
-    legacy_path = target / LEGACY_GUIDANCE_FILE
-    if not os.path.lexists(legacy_path):
-        return None
-    if _is_symlink_or_reparse(legacy_path) or not legacy_path.is_file():
-        raise CoreError(f"{LEGACY_GUIDANCE_FILE}: must be a regular non-symlink file")
-    data = load_json(legacy_path, LEGACY_GUIDANCE_FILE)
-    if not isinstance(data, dict):
-        raise CoreError(f"{LEGACY_GUIDANCE_FILE}: top level must be a JSON object")
-    domains = data.get("domains")
-    if not isinstance(domains, list) or not all(isinstance(d, str) for d in domains):
-        raise CoreError(f"{LEGACY_GUIDANCE_FILE}: 'domains' must be a list of domain names")
-    unknown = sorted(set(domains) - LEGACY_DOMAINS)
-    if unknown:
-        raise CoreError(f"{LEGACY_GUIDANCE_FILE}: unknown legacy domain(s): {unknown}")
-    return any(d != "release" for d in domains), ("release" in domains)
-
-
-def _has_real_release_dir(target: Path) -> bool:
-    for rel in (".agents", ".agents/tools", ".agents/tools/release"):
-        candidate = target / rel
-        if _is_symlink_or_reparse(candidate) or not candidate.is_dir():
-            return False
-    return True
+    match = re.fullmatch(
+        r"<!-- agent-scaffold:start \(managed; edit outside\) worktree=(on|off) "
+        r"conventions=(on|off) release=(on|off) -->", block.splitlines()[0]
+    )
+    if not match:
+        raise CoreError("unsupported or malformed managed header. Inspect ownership before a clean replacement")
+    return dict(zip(FEATURES, match.groups()))
 
 
 def resolve_settings(
-    target: Path,
-    *,
-    profile: Optional[str] = None,
-    conventions: Optional[bool] = None,
-    release: Optional[bool] = None,
-    agents_text: Optional[str] = None,
+    target: Path, *, worktree: Optional[bool] = None, conventions: Optional[bool] = None,
+    release: Optional[bool] = None, agents_text: Optional[str] = None,
 ) -> Settings:
+    if os.path.lexists(target / ".agents/scaffold.json"):
+        raise CoreError("unsupported .agents/scaffold.json. Inspect it before a clean replacement")
     agents = target / "AGENTS.md"
-    claude = target / "CLAUDE.md"
-    if agents_text is None:
-        if agents.is_file() and not _is_symlink_or_reparse(agents):
-            agents_text = _read_lf(agents)
-        elif not os.path.lexists(agents) and claude.is_file() and not _is_symlink_or_reparse(claude):
-            agents_text = _read_lf(claude)
-    block = extract_managed_block(agents_text) if agents_text else None
+    if not os.path.lexists(agents):
+        agents = target / "CLAUDE.md"
+    if agents_text is None and agents.is_file() and not _is_symlink_or_reparse(agents):
+        agents_text = _read_lf(agents)
+    block = extract_managed_block(agents_text or "")
     header = parse_managed_header(block) if block else {}
-    legacy_json = _load_legacy_scaffold_json(target)
-
-    # Profile resolution
-    resolved_profile = profile
-    if resolved_profile is None:
-        if "profile" in header:
-            if header["profile"] not in PROFILES:
-                raise CoreError(f"AGENTS.md: unsupported profile={header['profile']!r}")
-            resolved_profile = header["profile"]
-        elif block is not None:
-            if "### Worktree-per-change" in block:
-                resolved_profile = "default"
-            elif "## Agent Harness" in block:
-                resolved_profile = "light"
-            else:
-                raise CoreError(
-                    "AGENTS.md has an ambiguous legacy managed block; pass --profile default or --profile light"
-                )
-        else:
-            resolved_profile = "default"
-
-    # Conventions & release resolution (v2 header -> v1 domains/scaffold.json -> defaults)
-    migrated_from_v1 = False
-    inferred_conv: Optional[bool] = None
-    inferred_rel: Optional[bool] = None
-
-    if "conventions" in header or "release" in header:
-        c_raw = header.get("conventions")
-        r_raw = header.get("release")
-        if c_raw not in ("on", "off") or r_raw not in ("on", "off"):
-            raise CoreError("AGENTS.md: malformed v2 conventions/release header values")
-        inferred_conv = c_raw == "on"
-        inferred_rel = r_raw == "on"
-        if legacy_json is not None and legacy_json != (inferred_conv, inferred_rel):
-            if conventions is None or release is None:
-                raise CoreError(
-                    f"conflicting selections in AGENTS.md and legacy {LEGACY_GUIDANCE_FILE}; "
-                    "pass explicit --conventions/--no-conventions and --release/--no-release"
-                )
-    else:
-        v1_from_header: Optional[Tuple[bool, bool]] = None
-        if "domains" in header:
-            migrated_from_v1 = True
-            v1_from_header = _parse_legacy_domains_str(header["domains"], "AGENTS.md")
-        if legacy_json is not None:
-            migrated_from_v1 = True
-        if v1_from_header is not None and legacy_json is not None and v1_from_header != legacy_json:
-            if conventions is None or release is None:
-                raise CoreError(
-                    f"conflicting legacy selections in AGENTS.md and {LEGACY_GUIDANCE_FILE}; "
-                    "pass explicit --conventions/--no-conventions and --release/--no-release"
-                )
-        chosen_v1 = v1_from_header if v1_from_header is not None else legacy_json
-        if chosen_v1 is not None:
-            inferred_conv, inferred_rel = chosen_v1
-        else:
-            if block is not None:
-                migrated_from_v1 = True
-            inferred_conv = True
-            inferred_rel = _has_real_release_dir(target)
-
     return Settings(
-        profile=resolved_profile,
-        conventions=inferred_conv if conventions is None else conventions,
-        release=inferred_rel if release is None else release,
-        migrated_from_v1=migrated_from_v1,
-        legacy_record_present=(legacy_json is not None),
+        worktree if worktree is not None else header.get("worktree", "on") == "on",
+        conventions if conventions is not None else header.get("conventions", "on") == "on",
+        release if release is not None else header.get("release", "off") == "on",
     )
 
 
@@ -656,7 +474,7 @@ def render_agents_template(template_path: Path, settings: Settings) -> str:
     text = _read_lf(template_path)
     header_line = (
         f"<!-- agent-scaffold:start (managed; edit outside) "
-        f"profile={settings.profile} "
+        f"worktree={'on' if settings.worktree else 'off'} "
         f"conventions={'on' if settings.conventions else 'off'} "
         f"release={'on' if settings.release else 'off'} -->"
     )
@@ -665,8 +483,7 @@ def render_agents_template(template_path: Path, settings: Settings) -> str:
         raise CoreError(f"{template_path}: template must start with {START_PREFIX}")
     lines[0] = header_line
     rendered = "\n".join(lines) + "\n"
-    rendered = _toggle_section(rendered, WORKTREE_START, WORKTREE_END, settings.profile == "default")
-    rendered = _toggle_section(rendered, GUIDES_START, GUIDES_END, settings.conventions or settings.release)
+    rendered = _toggle_section(rendered, WORKTREE_START, WORKTREE_END, settings.worktree)
     rendered = _toggle_section(rendered, CONVENTIONS_START, CONVENTIONS_END, settings.conventions)
     rendered = _toggle_section(rendered, RELEASE_START, RELEASE_END, settings.release)
     # Collapse accidental triple blank lines from stripped optional blocks.
@@ -700,12 +517,21 @@ def managed_block_matches(agents_path: Path, template_path: Path, settings: Sett
 # ---------------------------------------------------------------------------
 
 
-def line_endings_candidate(target_path: Path, source_path: Path) -> bytes:
+def new_project(target: Path) -> bool:
+    # Only seed repository-wide policy in an empty checkout.
+    if any(p.name not in (".git", ".worktrees") for p in target.iterdir()):
+        return False
+    # An empty directory layout can also result from a sparse or deleted checkout.
+    tracked = _run_git(target, "--no-optional-locks", "ls-files", "-z", "--cached")
+    return tracked.returncode == 0 and not tracked.stdout
+
+
+def line_endings_candidate(target_path: Path, source_path: Path, *, seed: bool = True) -> bytes:
     block = _read_lf(source_path).rstrip("\n")
     if EOL_START not in block or EOL_END not in block:
         raise CoreError(f"{source_path}: missing managed EOL block markers")
     if not os.path.lexists(target_path):
-        return (block + "\n").encode("utf-8")
+        return (block + "\n").encode("utf-8") if seed else b""
     if _is_symlink_or_reparse(target_path) or not target_path.is_file():
         raise CoreError(f"{target_path}: expected a regular non-symlink file")
     existing, has_bom, newline = _read_text_with_style(target_path)
@@ -713,6 +539,8 @@ def line_endings_candidate(target_path: Path, source_path: Path) -> bytes:
     starts = [i for i, line in enumerate(lines) if line.strip() == EOL_START]
     ends = [i for i, line in enumerate(lines) if line.strip() == EOL_END]
     if not starts and not ends:
+        if not seed:
+            return target_path.read_bytes()
         body = existing.lstrip("\n")
         combined = block + "\n" + body if body else block + "\n"
         return _encode_with_style(combined, has_bom, newline)
@@ -750,15 +578,6 @@ def missing_required_lines(target: Path, lines: Sequence[str]) -> List[str]:
         raise CoreError(f"{target}: expected a regular non-symlink file")
     existing = set(_read_lf(target).splitlines())
     return [line for line in lines if line not in existing]
-
-
-def present_retired_lines(target: Path, lines: Sequence[str]) -> List[str]:
-    if not os.path.lexists(target):
-        return []
-    if _is_symlink_or_reparse(target) or not target.is_file():
-        raise CoreError(f"{target}: expected a regular non-symlink file")
-    existing = set(_read_lf(target).splitlines())
-    return [line for line in lines if line in existing]
 
 
 def _run_git(
@@ -842,7 +661,7 @@ def line_endings_checks(target: Path, managed_targets: Sequence[str]) -> List[Di
                     )
                 )
 
-    eol_ls = _run_git(target, "--no-optional-locks", "ls-files", "--eol", "-z")
+    eol_ls = _run_git(target, "--no-optional-locks", "ls-files", "--eol", "-z", "--", *managed_targets)
     if eol_ls.returncode != 0:
         checks.append(
             check_record(
@@ -891,14 +710,11 @@ def line_endings_checks(target: Path, managed_targets: Sequence[str]) -> List[Di
 def is_managed_hook_command(command: str) -> bool:
     if not isinstance(command, str):
         return False
-    normalized = command.replace("\\", "/")
-    if "alias.agent-scaffold-hook" in normalized.lower():
-        return True
-    if _MANAGED_LEGACY_HOOK_RE.search(normalized):
-        return True
-    if _MANAGED_PY_HOOK_RE.search(normalized):
-        return True
-    return False
+    return command in {
+        f"python -X utf8 {script} --{mode}"
+        for script in ('.agents/tools/hooks.py', '"${CLAUDE_PROJECT_DIR}/.agents/tools/hooks.py"')
+        for mode in ("guard", "budget")
+    }
 
 
 def _is_managed_entry(entry: Dict[str, Any]) -> bool:
@@ -941,28 +757,9 @@ def validate_hook_config(data: Any, label: str) -> Dict[str, Any]:
     return data
 
 
-def prepare_hooks(source_data: Dict[str, Any], profile: str) -> Dict[str, Any]:
+def prepare_hooks(source_data: Dict[str, Any], worktree: bool) -> Dict[str, Any]:
     validate_hook_config(source_data, "hook source")
-    result_hooks: Dict[str, List[Dict[str, Any]]] = {}
-    for event, groups in (source_data.get("hooks") or {}).items():
-        kept_groups: List[Dict[str, Any]] = []
-        for group in groups or []:
-            kept_entries = [
-                copy.deepcopy(entry)
-                for entry in (group.get("hooks") or [])
-                if not (
-                    profile == "light"
-                    and entry.get("type", "command") == "command"
-                    and "--guard" in entry.get("command", "")
-                )
-            ]
-            if kept_entries:
-                new_group = copy.deepcopy(group)
-                new_group["hooks"] = kept_entries
-                kept_groups.append(new_group)
-        if kept_groups:
-            result_hooks[event] = kept_groups
-    return {"hooks": result_hooks}
+    return source_data if worktree else {"hooks": {}}
 
 
 def _canonical_entry(entry: Dict[str, Any]) -> str:
@@ -982,7 +779,7 @@ def merge_hooks(existing_data: Optional[Dict[str, Any]], addition_data: Dict[str
     existing_hooks = base.get("hooks") or {}
     merged_hooks: Dict[str, List[Dict[str, Any]]] = {}
 
-    # Strip all prior managed hook entries (v1 & v2), preserving every user entry & order.
+    # Strip owned hook commands, preserving every user entry & order.
     for event, groups in existing_hooks.items():
         cleaned_groups: List[Dict[str, Any]] = []
         for group in groups or []:
@@ -1226,12 +1023,11 @@ def build_report(
 ) -> Dict[str, Any]:
     ok = not any(item["status"] in ("fail", "attention") for item in checks)
     return {
-        "schema_version": SCHEMA_VERSION,
         "scope": "harness-assets",
         "project_guidance": "not-assessed",
         "mode": mode,
         "target": str(target),
-        "profile": settings.profile,
+        "worktree": settings.worktree,
         "conventions": settings.conventions,
         "release": settings.release,
         "apply_mode": apply_mode,
@@ -1240,21 +1036,61 @@ def build_report(
     }
 
 
-def render_report(rep: Dict[str, Any]) -> str:
-    lines = [
-        f"mode: {rep['mode']}  profile: {rep['profile']}  "
-        f"conventions: {'on' if rep['conventions'] else 'off'}  "
-        f"release: {'on' if rep['release'] else 'off'}  "
-        f"ok: {'true' if rep['ok'] else 'false'}"
-    ]
-    if rep.get("apply_mode"):
-        lines.append(f"recommended: {rep['apply_mode']}")
-    for item in rep["checks"]:
-        suffix = f" — {item['detail']}" if item.get("detail") else ""
-        lines.append(f"  [{item['status']}] {item['id']}: {item['path']}{suffix}")
-        if item.get("fix") and item["status"] in ("fail", "attention", "refresh", "remove"):
-            lines.append(f"      fix: {item['fix']}")
-    return "\n".join(lines)
+def budget_checks(target: Path) -> List[Dict[str, Any]]:
+    paths = _run_git(target, "--no-optional-locks", "ls-files", "-z", "--cached", "--others",
+                     "--exclude-standard", "--", "AGENTS.md", ":(glob)**/AGENTS.md")
+    if paths.returncode:
+        raise CoreError(f"cannot list authority documents: {paths.stderr.strip()}")
+    checks = []
+    for rel in sorted(set(paths.stdout.split("\0")) - {""}):
+        path = _require_safe_ancestors(target, rel)
+        if _is_symlink_or_reparse(path) or not path.is_file():
+            continue
+        text = _read_lf(path)
+        limit = 8000 if rel == "AGENTS.md" else 4000
+        managed = len(extract_managed_block(text) or "") if rel == "AGENTS.md" else 0
+        checks.append(dict(id="authority.characters", path=rel, status="warning" if len(text) > limit else "pass",
+                           total=len(text), limit=limit, managed=managed, project=len(text) - managed))
+    return checks
+
+
+def summarize(rep: Dict[str, Any], verbose: bool) -> Dict[str, Any]:
+    result = {key: rep[key] for key in ("ok", "mode")}
+    issues = [c for c in rep["checks"] if c["status"] in ("attention", "fail")]
+    warnings = [c for c in rep["checks"] if c["status"] == "warning"]
+    if rep["mode"] == "plan":
+        result["action"] = "resolve" if issues else rep["apply_mode"]
+    elif rep["mode"] in ("apply", "upgrade"):
+        result.update(verified=rep["ok"], scope=rep["scope"], project_guidance=rep["project_guidance"])
+    else:
+        result["passed"] = sum(c["status"] == "pass" for c in rep["checks"])
+    changes = [c for c in rep.get("changes", rep["checks"]) if c["status"] in ("adopt", "create", "refresh", "remove")]
+    if changes:
+        result["changes"] = {op: sorted({c["path"] for c in changes if c["status"] == op})
+                             for op in sorted({c["status"] for c in changes})}
+    if issues:
+        result["errors"] = issues
+    if warnings:
+        result["warnings"] = warnings
+    if verbose:
+        result.update({key: value for key, value in rep.items() if key not in ("changes", "apply_mode")})
+    return result
+
+
+def emit(result: Dict[str, Any], human: bool) -> None:
+    if human:
+        print("\n".join(f"{k}: {json.dumps(v, ensure_ascii=False, indent=2) if isinstance(v, (dict, list)) else v}"
+                        for k, v in result.items()))
+    else:
+        print(json.dumps(result, separators=(",", ":"), ensure_ascii=False))
+
+
+def removable_asset(path: Path, rel: str, manifest: Dict[str, Any], skill_root: Path) -> bool:
+    digest = manifest["retired_assets"].get(rel)
+    if digest:
+        return hashlib.sha256(path.read_bytes()).hexdigest() == digest
+    entry = next(item for item in manifest["assets"] if item["target"] == rel)
+    return path.read_bytes() == (skill_root / entry["source"]).read_bytes()
 
 
 def _retired_and_deactivated_paths(target: Path, manifest: Dict[str, Any], settings: Settings) -> List[str]:
@@ -1306,8 +1142,8 @@ def _inspect_copy_asset(skill_root: Path, target: Path, item: Dict[str, Any], *,
             "run agent-scaffold upgrade",
             detail="managed runtime drift requires upgrade",
         )
-    if for_verify and item["executable"] and os.name != "nt" and not os.access(dest, os.X_OK):
-        return check_record(item["id"], "fail", item["target"], "run agent-scaffold upgrade", detail="missing executable bit")
+    if item["executable"] and os.name != "nt" and not os.access(dest, os.X_OK):
+        return check_record(item["id"], "fail" if for_verify else "refresh", item["target"], "run agent-scaffold upgrade", detail="missing executable bit")
     return check_record(item["id"], "pass" if for_verify else "present", item["target"], "")
 
 
@@ -1316,7 +1152,7 @@ def _inspect_hooks(skill_root: Path, target: Path, settings: Settings, item: Dic
         dest = _require_safe_ancestors(target, item["target"])
     except CoreError as exc:
         return check_record(item["id"], "fail" if for_verify else "attention", item["target"], "replace symlinked parent directory with a real directory", detail=str(exc))
-    expected = prepare_hooks(load_json(skill_root / item["source"]), settings.profile)
+    expected = prepare_hooks(load_json(skill_root / item["source"]), settings.worktree)
     if os.path.lexists(dest) and (_is_symlink_or_reparse(dest) or not dest.is_file()):
         return check_record(
             item["id"],
@@ -1326,12 +1162,9 @@ def _inspect_hooks(skill_root: Path, target: Path, settings: Settings, item: Dic
             detail=f"{item['target']}: symlinked or non-regular hook configs are unsupported",
         )
     if not dest.exists():
-        return check_record(
-            item["id"],
-            "fail" if for_verify else "create",
-            item["target"],
-            "run agent-scaffold apply" if for_verify else "",
-        )
+        if not settings.worktree:
+            return check_record(item["id"], "pass" if for_verify else "present", item["target"], "")
+        return check_record(item["id"], "fail" if for_verify else "create", item["target"], "run agent-scaffold apply")
     try:
         current = load_json(dest, item["target"])
         issues = verify_hooks(current, expected)
@@ -1354,9 +1187,8 @@ def _inspect_hooks(skill_root: Path, target: Path, settings: Settings, item: Dic
     return check_record(item["id"], "pass" if for_verify else "present", item["target"], "")
 
 
-def build_doctor(target: Path, manifest: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+def build_doctor(target: Path, settings: Settings) -> Dict[str, Any]:
     relink = _relink_mod()
-    settings = Settings(profile="default", conventions=True, release=False)
     checks: List[Dict[str, Any]] = []
     try:
         relink.doctor(target)
@@ -1373,7 +1205,8 @@ def build_doctor(target: Path, manifest: Optional[Dict[str, Any]] = None) -> Dic
                 detail=str(exc),
             )
         )
-    checks.append(hook_python_check())
+    if settings.worktree:
+        checks.append(hook_python_check())
     return build_report("doctor", target, settings, checks)
 
 
@@ -1385,7 +1218,7 @@ def build_plan(
     skill_root: Path = SKILL_DIR,
 ) -> Dict[str, Any]:
     checks: List[Dict[str, Any]] = _boundary_checks(target)
-    needs_upgrade = settings.migrated_from_v1 or settings.legacy_record_present
+    needs_upgrade = False
 
     # AGENTS.md & CLAUDE.md
     agents = target / "AGENTS.md"
@@ -1443,7 +1276,7 @@ def build_plan(
     eol_asset = asset_by_id(manifest, "contract.line-endings")
     eol_path = target / eol_asset["target"]
     try:
-        eol_expected = line_endings_candidate(eol_path, skill_root / eol_asset["source"])
+        eol_expected = line_endings_candidate(eol_path, skill_root / eol_asset["source"], seed=new_project(target))
     except CoreError as exc:
         checks.append(check_record(eol_asset["id"], "attention", eol_asset["target"], "repair .gitattributes EOL markers", detail=str(exc)))
     else:
@@ -1462,10 +1295,15 @@ def build_plan(
                 needs_upgrade = True
             checks.append(rec)
         else:
+            if item["id"] == "seed.editorconfig" and not new_project(target):
+                continue
             dest = target / item["target"]
-            checks.append(check_record(item["id"], "present" if os.path.lexists(dest) else "create", item["target"], ""))
+            if os.path.lexists(dest) and (_is_symlink_or_reparse(dest) or not dest.is_file()):
+                checks.append(check_record(item["id"], "attention", item["target"], "resolve a conflicting seed path"))
+            else:
+                checks.append(check_record(item["id"], "present" if dest.exists() else "create", item["target"], ""))
 
-    # Retired v1 & deactivated assets
+    # Retired & deactivated assets
     for rel in _retired_and_deactivated_paths(target, manifest, settings):
         try:
             full = _require_safe_ancestors(target, rel)
@@ -1474,9 +1312,11 @@ def build_plan(
             continue
         if _is_symlink_or_reparse(full) or not full.is_file():
             checks.append(check_record(f"retired.{rel}", "attention", rel, "remove non-regular or symlinked retired path manually", detail="refusing to delete symlink or non-regular path"))
+        elif not removable_asset(full, rel, manifest, skill_root):
+            checks.append(check_record(f"retired.{rel}", "attention", rel, "preserve custom content and resolve the conflict"))
         else:
             needs_upgrade = True
-            checks.append(check_record(f"retired.{rel}", "remove", rel, "run agent-scaffold upgrade", detail="retired v1 or deactivated scaffold asset"))
+            checks.append(check_record(f"retired.{rel}", "remove", rel, "run agent-scaffold upgrade", detail="retired or deactivated scaffold asset"))
 
     # Hooks
     for item in active_assets(manifest, settings, strategies=("merge-json",)):
@@ -1485,7 +1325,7 @@ def build_plan(
             needs_upgrade = True
         checks.append(rec)
 
-    # Line invariants + retired lines
+    # Line invariants
     for inv in active_line_invariants(manifest, settings):
         try:
             missing = missing_required_lines(target / inv["target"], inv["lines"])
@@ -1501,36 +1341,29 @@ def build_plan(
                     detail=f"missing {len(missing)} line(s)" if missing else None,
                 )
             )
-    for rel_target, r_lines in manifest.get("retired_lines", {}).items():
-        try:
-            lingering = present_retired_lines(target / rel_target, r_lines)
-        except CoreError as exc:
-            checks.append(check_record(f"retired-lines.{rel_target}", "attention", rel_target, f"replace non-regular {rel_target} with a regular file", detail=str(exc)))
-        else:
-            if lingering:
-                needs_upgrade = True
-                checks.append(
-                    check_record(
-                        f"retired-lines.{rel_target}",
-                        "refresh",
-                        rel_target,
-                        "run agent-scaffold upgrade",
-                        detail=f"remove {len(lingering)} retired v1 line(s)",
-                    )
-                )
-
     # Symlink & subagent preflight
     try:
         preflight_symlinks(target)
     except (CoreError, _relink_mod().ContractError) as exc:
         checks.append(check_record("preflight.symlinks", "attention", str(target), "resolve projection conflict", detail=str(exc)))
+    gen = _subagent_mod()
     try:
-        _importer_mod().import_subagents(target, preflight_only=True, quiet=True)
+        wanted, stale, _ = gen.plan_projections(target, gen.load_subagents(target))
+        if stale or any(not x["path"].is_file() or x["path"].read_bytes() != x["content"].encode("utf-8") for x in wanted):
+            checks.append(check_record("projection.subagents", "refresh", ".agents/subagents", "regenerate shared agents"))
     except SystemExit as exc:
         checks.append(check_record("preflight.subagents", "attention", ".agents/subagents", "resolve subagent conflict", detail=str(exc)))
-
-    apply_mode = "upgrade" if needs_upgrade else "apply"
-    return build_report("plan", target, settings, checks, apply_mode=apply_mode)
+    try:
+        if (target / ".agents/skills").is_dir() and _relink_mod().check_skills(target):
+            checks.append(check_record("projection.skills", "refresh", ".claude/skills", "relink project skills"))
+    except _relink_mod().ContractError as exc:
+        checks.append(check_record("projection.skills", "attention", ".claude/skills", "resolve skill conflict", detail=str(exc)))
+    if settings.worktree:
+        checks.append(hook_python_check())
+    action = "upgrade" if needs_upgrade else "apply"
+    if all(c["status"] in ("pass", "present") for c in checks):
+        action = "none"
+    return build_report("plan", target, settings, checks, apply_mode=action)
 
 
 def build_verify(
@@ -1539,13 +1372,15 @@ def build_verify(
     manifest: Dict[str, Any],
     *,
     skill_root: Path = SKILL_DIR,
+    pending_links: Sequence[str] = (),
 ) -> Dict[str, Any]:
     checks: List[Dict[str, Any]] = []
     for item in _boundary_checks(target):
         item["status"] = "fail"
         checks.append(item)
 
-    checks.append(hook_python_check())
+    if settings.worktree:
+        checks.append(hook_python_check())
 
     # AGENTS.md
     template_path = skill_root / asset_by_id(manifest, "contract.agents")["source"]
@@ -1563,12 +1398,19 @@ def build_verify(
     except CoreError as exc:
         checks.append(check_record("contract.agents", "fail", "AGENTS.md", "repair malformed markers", detail=str(exc)))
 
+    # A project may customize the maintenance page. Its resident route must still work.
+    maintenance = asset_by_id(manifest, "seed.harness-readme")["target"]
+    page = target / maintenance
+    ready = page.is_file() and not _is_symlink_or_reparse(page)
+    checks.append(check_record("seed.harness-readme", "pass" if ready else "fail", maintenance,
+                               "" if ready else "restore the project maintenance entry or run upgrade"))
+
     # Active copy assets
     active_copy = active_assets(manifest, settings, strategies=("copy",))
     for item in active_copy:
         checks.append(_inspect_copy_asset(skill_root, target, item, for_verify=True))
 
-    # No lingering retired v1 / deactivated assets
+    # No lingering retired / deactivated assets
     for rel in _retired_and_deactivated_paths(target, manifest, settings):
         checks.append(
             check_record(
@@ -1576,7 +1418,7 @@ def build_verify(
                 "fail",
                 rel,
                 "run agent-scaffold upgrade",
-                detail="retired v1 or deactivated scaffold asset still present",
+                detail="retired or deactivated scaffold asset still present",
             )
         )
 
@@ -1589,7 +1431,7 @@ def build_verify(
     eol_path = target / eol_asset["target"]
     try:
         eol_ok = eol_path.is_file() and eol_path.read_bytes() == line_endings_candidate(
-            eol_path, skill_root / eol_asset["source"]
+            eol_path, skill_root / eol_asset["source"], seed=False
         )
         checks.append(
             check_record(
@@ -1618,28 +1460,16 @@ def build_verify(
                 )
             )
 
-    # Match plan/upgrade's retired-line contract: verify must not certify incomplete migration.
-    for rel_target, r_lines in manifest.get("retired_lines", {}).items():
-        try:
-            lingering = present_retired_lines(target / rel_target, r_lines)
-        except CoreError as exc:
-            checks.append(check_record(f"retired-lines.{rel_target}", "fail", rel_target, f"replace non-regular {rel_target} with a regular file", detail=str(exc)))
-        else:
-            if lingering:
-                checks.append(
-                    check_record(
-                        f"retired-lines.{rel_target}",
-                        "fail",
-                        rel_target,
-                        "run agent-scaffold upgrade",
-                        detail=f"remove {len(lingering)} retired v1 line(s)",
-                    )
-                )
-
     checks.extend(line_endings_checks(target, [item["target"] for item in active_copy]))
 
     # Real symlinks
     sym_failures = verify_symlinks(target)
+    for link in pending_links:
+        pending = [f for f in sym_failures if f.startswith(f"tracked {link} has git mode ")]
+        if pending:
+            checks.append(dict(id="projection.index", status="warning", path=link,
+                               detail="Stage the new symlink with the source before independent verification."))
+            sym_failures = [f for f in sym_failures if f not in pending]
     if sym_failures:
         checks.append(
             check_record(
@@ -1675,11 +1505,15 @@ def build_verify(
             )
         )
 
+    try:
+        checks.extend(budget_checks(target))
+    except CoreError as exc:
+        checks.append(check_record("authority.characters", "fail", "AGENTS.md", "check authority documents", detail=str(exc)))
     return build_report("verify", target, settings, checks)
 
 
 # ---------------------------------------------------------------------------
-# Single-Process Apply & One-Shot v1 -> v2 Upgrade
+# Apply and upgrade
 # ---------------------------------------------------------------------------
 
 
@@ -1690,28 +1524,20 @@ def apply_harness(
     mode: str,
     *,
     skill_root: Path = SKILL_DIR,
-) -> None:
+) -> Dict[str, Any]:
     if mode not in ("apply", "upgrade"):
         raise CoreError(f"unsupported mutating mode: {mode}")
 
     # Preflight before any write.
     plan = build_plan(target, settings, manifest, skill_root=skill_root)
-    attentions = [c for c in plan["checks"] if c["status"] == "attention"]
+    attentions = [c for c in plan["checks"] if c["status"] in ("fail", "attention")]
     if attentions:
         summary = "; ".join(f"{c['path']}: {c.get('detail') or c['fix']}" for c in attentions)
         raise CoreError(f"preflight failed — {summary}")
 
-    if mode == "apply":
-        if settings.migrated_from_v1:
-            raise CoreError("existing v1 scaffold detected; run `upgrade` for one-shot migration to v2")
-        if plan["apply_mode"] == "upgrade":
-            drift = [
-                c
-                for c in plan["checks"]
-                if c["status"] in ("refresh", "remove")
-            ]
-            first = drift[0]["path"] if drift else "AGENTS.md"
-            raise CoreError(f"{first}: managed harness drift requires upgrade")
+    if mode == "apply" and plan["apply_mode"] == "upgrade":
+        first = next(c["path"] for c in plan["checks"] if c["status"] in ("refresh", "remove"))
+        raise CoreError(f"{first}: managed harness drift requires upgrade")
 
     relink = _relink_mod()
     try:
@@ -1719,13 +1545,8 @@ def apply_harness(
     except relink.ContractError as exc:
         raise CoreError(str(exc)) from exc
 
-    print(
-        f"[harness] target: {target}  mode: {mode}  profile: {settings.profile}  "
-        f"conventions: {'on' if settings.conventions else 'off'}  "
-        f"release: {'on' if settings.release else 'off'}"
-    )
-
-    # 1-2. Compute and write AGENTS.md atomically BEFORE touching CLAUDE.md (non-destructive adoption).
+    seed_project = new_project(target)
+    # Compute and write AGENTS.md atomically BEFORE touching CLAUDE.md (non-destructive adoption).
     agents = target / "AGENTS.md"
     claude = target / "CLAUDE.md"
     adopted_from_claude = (
@@ -1747,34 +1568,29 @@ def apply_harness(
         updated_bytes = _encode_with_style(updated_agents, agents_bom, agents_nl)
         if not agents.is_file() or agents.read_bytes() != updated_bytes:
             atomic_write_bytes(agents, updated_bytes)
-            if adopted_from_claude:
-                print("[harness] CLAUDE.md prose adopted as AGENTS.md (SSOT)")
-            else:
-                print("[harness] AGENTS.md managed block updated (project prose preserved)")
+    ensure_claude_md_symlink(target, skip_doctor=True, replace_existing=adopted_from_claude)
 
-    # 3. Ensure CLAUDE.md -> AGENTS.md real symlink (atomic replacement after AGENTS.md is persisted).
-    if ensure_claude_md_symlink(target, skip_doctor=True, replace_existing=adopted_from_claude):
-        print("[harness] CLAUDE.md -> AGENTS.md linked")
-
-    # 4. Install / refresh active copy & seed assets (preserving mtime on unchanged files).
+    # Install / refresh active copy & seed assets (preserving mtime on unchanged files).
     for item in active_assets(manifest, settings, strategies=("copy", "seed")):
         src = skill_root / item["source"]
         dest = _require_safe_ancestors(target, item["target"])
         if item["strategy"] == "seed":
+            if item["id"] == "seed.editorconfig" and not seed_project:
+                continue
             if not os.path.lexists(dest):
                 atomic_replace_file(src, dest, executable=False)
         else:
             atomic_replace_file(src, dest, executable=item["executable"])
 
-    # 5. On upgrade: remove retired v1 and deactivated managed assets + prune empty dirs.
-    removed: List[str] = []
+    # On upgrade: remove retired and deactivated managed assets + prune empty dirs.
     if mode == "upgrade":
         for rel in _retired_and_deactivated_paths(target, manifest, settings):
             full = _require_safe_ancestors(target, rel)
             if _is_symlink_or_reparse(full) or not full.is_file():
                 raise CoreError(f"refusing to delete symlink or non-regular retired path: {rel}")
+            if not removable_asset(full, rel, manifest, skill_root):
+                raise CoreError(f"retired file modified: {rel}")
             full.unlink()
-            removed.append(rel)
         for rel_dir in PRUNABLE_DIRS:
             d = target / rel_dir
             if d.is_dir() and not _is_symlink_or_reparse(d):
@@ -1782,20 +1598,18 @@ def apply_harness(
                     d.rmdir()
                 except OSError:
                     pass
-        if removed:
-            print(f"[harness] retired {len(removed)} obsolete v1/deactivated file(s): {', '.join(removed)}")
 
-    # 6. Ensure source directories & .gitkeep seeds.
+    # Ensure source directories & .gitkeep seeds.
     for keep_rel in (".agents/skills/.gitkeep", ".agents/subagents/.gitkeep"):
         keep = _require_safe_ancestors(target, keep_rel)
         keep.parent.mkdir(parents=True, exist_ok=True)
         if not os.path.lexists(keep):
             atomic_write_bytes(keep, b"")
 
-    # 7. Reconcile .gitattributes (EOL block + line invariants) in ONE atomic write.
+    # Reconcile .gitattributes (EOL block + line invariants) in ONE atomic write.
     eol_asset = asset_by_id(manifest, "contract.line-endings")
     gitattr_path = target / eol_asset["target"]
-    eol_bytes = line_endings_candidate(gitattr_path, skill_root / eol_asset["source"])
+    eol_bytes = line_endings_candidate(gitattr_path, skill_root / eol_asset["source"], seed=seed_project)
     ga_bom = eol_bytes.startswith(b"\xef\xbb\xbf")
     ga_decoded = (eol_bytes[3:] if ga_bom else eol_bytes).decode("utf-8")
     ga_nl = "\r\n" if ("\r\n" in ga_decoded and ga_decoded.count("\r\n") == ga_decoded.count("\n")) else "\n"
@@ -1806,15 +1620,13 @@ def apply_harness(
         if inv["target"] == ".gitattributes"
         for line in inv["lines"]
     ]
-    gitattr_ret = manifest.get("retired_lines", {}).get(".gitattributes", []) if mode == "upgrade" else []
     gitattr_final = _encode_with_style(
-        reconcile_lines(ga_lf, gitattr_req, remove_lines=gitattr_ret), ga_bom, ga_nl
+        reconcile_lines(ga_lf, gitattr_req), ga_bom, ga_nl
     )
     if not gitattr_path.is_file() or gitattr_path.read_bytes() != gitattr_final:
         atomic_write_bytes(gitattr_path, gitattr_final)
-        print("[harness] .gitattributes reconciled (project rules preserved; no renormalization)")
 
-    # 8. Reconcile .gitignore in ONE atomic write.
+    # Reconcile .gitignore in ONE atomic write.
     gitignore_path = target / ".gitignore"
     if os.path.lexists(gitignore_path) and (_is_symlink_or_reparse(gitignore_path) or not gitignore_path.is_file()):
         raise CoreError(".gitignore: expected a regular non-symlink file")
@@ -1824,71 +1636,47 @@ def apply_harness(
         if inv["target"] == ".gitignore"
         for line in inv["lines"]
     ]
-    gitignore_ret = manifest.get("retired_lines", {}).get(".gitignore", []) if mode == "upgrade" else []
     if gitignore_path.is_file():
         existing_gi, gi_bom, gi_nl = _read_text_with_style(gitignore_path)
     else:
         existing_gi, gi_bom, gi_nl = None, False, "\n"
     gitignore_final = _encode_with_style(
-        reconcile_lines(existing_gi, gitignore_req, remove_lines=gitignore_ret), gi_bom, gi_nl
+        reconcile_lines(existing_gi, gitignore_req), gi_bom, gi_nl
     )
     if not gitignore_path.is_file() or gitignore_path.read_bytes() != gitignore_final:
         atomic_write_bytes(gitignore_path, gitignore_final)
 
-    # 9. Reconcile host hooks in memory (no-op preserves mtime).
+    # Reconcile host hooks in memory (no-op preserves mtime).
     for item in active_assets(manifest, settings, strategies=("merge-json",)):
         dest = _require_safe_ancestors(target, item["target"])
-        addition = prepare_hooks(load_json(skill_root / item["source"]), settings.profile)
+        addition = prepare_hooks(load_json(skill_root / item["source"]), settings.worktree)
         existing_cfg = load_json(dest, item["target"]) if dest.is_file() else None
         merged = merge_hooks(existing_cfg, addition)
+        if merged == (existing_cfg or {}):
+            continue
         payload = json_text(merged).encode("utf-8")
         if not dest.is_file() or dest.read_bytes() != payload:
             atomic_write_bytes(dest, payload)
-            print(f"[harness] hooks wired -> {item['target']}")
 
-    # 10. Sync project skills & import/generate subagents in-process.
     relink.sync_skills(target, skip_doctor=True)
-    try:
-        _importer_mod().import_subagents(target, preflight_only=False)
-    except SystemExit as exc:
-        if exc.code not in (None, 0):
-            raise CoreError(str(exc)) from exc
-
-    # Advisory warning if `python` is not on PATH for host hooks.
-    hp = hook_python_check()
-    if hp["status"] != "pass":
-        print(f"[harness] WARN: {hp.get('detail')} ({hp['fix']})", file=sys.stderr)
-
-    print(f"[harness] {mode} complete.")
-    if settings.profile == "default":
-        print("[harness] next: start changes with `python .agents/tools/worktree.py new <name>`.")
+    _subagent_mod().run(target, quiet=True)
+    return plan
 
 
-# ---------------------------------------------------------------------------
-# Public CLI & Minimal Maintenance Subcommands
-# ---------------------------------------------------------------------------
+USAGE = """Usage: python harness-core.py <mode> [options]
 
+  apply    Install and verify the harness
+  upgrade  Refresh managed assets and verify
+  plan     Preview pending changes
+  verify   Check assets and report authority document size warnings
+  doctor   Probe symlinks and hook prerequisites
 
-USAGE = """agent-scaffold — install, plan, verify, or upgrade the v2 Agent harness.
-
-Usage:
-  bash agent-scaffold.sh <apply|upgrade|plan|verify|doctor> [flags]
-  python scripts/harness-core.py <apply|upgrade|plan|verify|doctor> [flags]
-
-Modes:
-  apply     install or reconcile harness assets; refuses managed runtime drift
-  upgrade   refresh managed runtime and migrate v1 scaffolds to v2 in one shot
-  plan      read-only preview of actions and recommended apply/upgrade mode
-  verify    read-only contract, drift, hook, EOL, and projection verification
-  doctor    read-only symlink and host hook-python prerequisite check
-
-Flags:
-  --profile <default|light>      worktree governance (default) or light (no worktree guard)
-  --conventions / --no-conventions  toggle .agents/conventions/ guides (default: on)
-  --release / --no-release       toggle .agents/tools/release/ runtime (default: off)
-  --repo <path>                  target git repository (default: current repository)
-  --json                         structured JSON output (plan, verify, doctor only)
-  -h, --help                     show this help
+  --repo PATH                     Target checkout (default: current)
+  --worktree / --no-worktree      Worktree tool and guard (default on)
+  --conventions / --no-conventions  Guides and quality rules (default on)
+  --release / --no-release        Release tools (default off)
+  --verbose                       Include individual checks
+  --human                         Render for a terminal (default JSON)
 """
 
 
@@ -1914,75 +1702,25 @@ def _parse_public_cli(argv: Sequence[str]) -> Dict[str, Any]:
     if rest in (["-h"], ["--help"]):
         return {"help": True}
 
-    profile: Optional[str] = None
-    conventions: Optional[bool] = None
-    release: Optional[bool] = None
-    repo: Optional[str] = None
-    as_json = False
-    i = 0
-    while i < len(rest):
-        arg = rest[i]
-        if arg in ("-h", "--help"):
-            raise CoreError("-h/--help cannot be combined with other arguments")
-        if arg == "--profile":
-            if i + 1 >= len(rest) or rest[i + 1] not in PROFILES:
-                raise CoreError("--profile requires default or light")
-            profile = rest[i + 1]
-            i += 2
-        elif arg.startswith("--profile="):
-            val = arg.split("=", 1)[1]
-            if val not in PROFILES:
-                raise CoreError(f"unknown profile: {val} (default|light)")
-            profile = val
-            i += 1
-        elif arg == "--conventions":
-            if conventions is False:
-                raise CoreError("cannot combine --conventions and --no-conventions")
-            conventions = True
-            i += 1
-        elif arg == "--no-conventions":
-            if conventions is True:
-                raise CoreError("cannot combine --conventions and --no-conventions")
-            conventions = False
-            i += 1
-        elif arg == "--release":
-            if release is False:
-                raise CoreError("cannot combine --release and --no-release")
-            release = True
-            i += 1
-        elif arg == "--no-release":
-            if release is True:
-                raise CoreError("cannot combine --release and --no-release")
-            release = False
-            i += 1
-        elif arg == "--repo":
-            if i + 1 >= len(rest):
-                raise CoreError("--repo requires a path")
-            repo = rest[i + 1]
-            i += 2
-        elif arg.startswith("--repo="):
-            repo = arg.split("=", 1)[1]
-            i += 1
-        elif arg == "--json":
-            as_json = True
-            i += 1
+    parsed: Dict[str, Any] = {"mode": mode, "help": False, "repo": None, "human": False, "verbose": False}
+    flags = {prefix + feature: (feature, prefix == "--") for prefix in ("--", "--no-") for feature in FEATURES}
+    args = iter(rest)
+    for arg in args:
+        if arg in flags:
+            key, value = flags[arg]
+            if key in parsed:
+                raise CoreError(f"choose one setting for {key}")
+            parsed[key] = value
+        elif arg == "--repo" or arg.startswith("--repo="):
+            value = next(args, "") if arg == "--repo" else arg.split("=", 1)[1]
+            if not value or value.startswith("--") or parsed["repo"] is not None:
+                raise CoreError("--repo requires one path")
+            parsed["repo"] = value
+        elif arg in ("--human", "--verbose"):
+            parsed[arg[2:]] = True
         else:
             raise CoreError(f"unknown flag: {arg}")
-
-    if as_json and mode not in ("plan", "verify", "doctor"):
-        raise CoreError("--json is available only for plan, verify, and doctor")
-    if mode == "doctor" and any(v is not None for v in (profile, conventions, release)):
-        raise CoreError("doctor does not accept --profile, --conventions, or --release")
-
-    return {
-        "help": False,
-        "mode": mode,
-        "profile": profile,
-        "conventions": conventions,
-        "release": release,
-        "repo": repo,
-        "json": as_json,
-    }
+    return parsed
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -2002,14 +1740,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 0
         if raw[:2] == ["assets", "list"]:
             manifest = load_manifest(DEFAULT_MANIFEST)
-            profile = "default"
-            conventions = True
-            release = True
             if "--target" in raw:
                 t_path = Path(raw[raw.index("--target") + 1]).resolve()
                 s = resolve_settings(t_path)
             else:
-                s = Settings(profile=profile, conventions=conventions, release=release)
+                s = Settings(True, True, True)
             for item in active_assets(manifest, s, strategies=("copy",)):
                 print(
                     f"{item['id']}\t{item['source']}\t{item['target']}\t"
@@ -2024,54 +1759,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         manifest = load_manifest(DEFAULT_MANIFEST)
         target = _resolve_repo_root(parsed["repo"])
         mode = parsed["mode"]
-        if mode == "doctor":
-            rep = build_doctor(target)
-            print(json_text(rep) if parsed["json"] else render_report(rep), end="" if parsed["json"] else "\n")
-            return 0 if rep["ok"] else 1
 
-        try:
-            settings = resolve_settings(
-                target,
-                profile=parsed["profile"],
-                conventions=parsed["conventions"],
-                release=parsed["release"],
-            )
-        except CoreError as exc:
-            if mode in ("plan", "verify") and parsed["json"]:
-                fallback = Settings(
-                    profile=parsed["profile"] or "default",
-                    conventions=True if parsed["conventions"] is None else parsed["conventions"],
-                    release=False if parsed["release"] is None else parsed["release"],
-                )
-                rep = build_report(
-                    mode,
-                    target,
-                    fallback,
-                    [
-                        check_record(
-                            "contract.settings",
-                            "attention" if mode == "plan" else "fail",
-                            "AGENTS.md",
-                            "repair AGENTS.md markers/header or legacy .agents/scaffold.json",
-                            detail=str(exc),
-                        )
-                    ],
-                )
-                print(json_text(rep), end="")
-                return 2
-            raise
-        if mode == "plan":
+        settings = resolve_settings(target, **{key: parsed[key] for key in FEATURES if key in parsed})
+        if mode == "doctor":
+            rep = build_doctor(target, settings)
+        elif mode == "plan":
             rep = build_plan(target, settings, manifest)
-            print(json_text(rep) if parsed["json"] else render_report(rep), end="" if parsed["json"] else "\n")
-            return 0
-        if mode == "verify":
+        elif mode == "verify":
             rep = build_verify(target, settings, manifest)
-            print(json_text(rep) if parsed["json"] else render_report(rep), end="" if parsed["json"] else "\n")
-            return 0 if rep["ok"] else 1
-        apply_harness(target, settings, manifest, mode)
-        return 0
-    except CoreError as exc:
-        print(f"[harness] ABORT: {exc}", file=sys.stderr)
+        else:
+            plan = apply_harness(target, settings, manifest, mode)
+            converted = [c["path"] for c in plan["checks"]
+                         if c["id"] == "projection.claude-md" and c["status"] in ("adopt", "refresh")]
+            rep = build_verify(target, settings, manifest, pending_links=converted)
+            rep.update(mode=mode, changes=plan["checks"])
+        emit(summarize(rep, parsed["verbose"]), parsed["human"])
+        return 0 if rep["ok"] else 1
+    except (CoreError, OSError, UnicodeError, _relink_mod().ContractError) as exc:
+        emit({"ok": False, "mode": raw[0] if raw else "usage", "error": str(exc)}, "--human" in raw)
         return 2
 
 

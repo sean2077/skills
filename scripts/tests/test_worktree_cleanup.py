@@ -7,6 +7,7 @@ the native Windows cases additionally hold an actual process current directory.
 
 from contextlib import contextmanager
 import os
+import json
 from pathlib import Path
 import queue
 import shutil
@@ -407,6 +408,62 @@ exec "${TEST_REAL_GIT:?}" "$@"
         self.assertFalse(target.exists())
         self.assertEqual(self.git(self.primary, "rev-parse", "main"), main_before)
         self.assertNotEqual(self.git(self.primary, "branch", "--list", "fix/task"), "")
+
+    def test_sync_fast_forward_and_report_base(self):
+        self.git(self.primary, "checkout", "-qb", "other")
+        self.git(self.primary, "commit", "--allow-empty", "-qm", "remote")
+        head = self.git(self.primary, "rev-parse", "HEAD").strip()
+        self.git(self.primary, "push", "-q", "origin", "HEAD:main")
+        self.git(self.primary, "checkout", "-q", "main")
+        cp = self.invoke("new", "fresh", "--sync")
+        self.assert_code(cp, 0)
+        data = json.loads(cp.stdout)
+        self.assertEqual(data["sync"], "fast_forward")
+        self.assertEqual(data["base"], head)
+        self.assertEqual(self.git(Path(data["path"]), "rev-parse", "HEAD").strip(), head)
+
+    def test_sync_diverged_or_unconfigured_never_creates(self):
+        self.git(self.primary, "checkout", "-qb", "other")
+        self.git(self.primary, "commit", "--allow-empty", "-qm", "remote")
+        self.git(self.primary, "push", "-q", "origin", "HEAD:main")
+        self.git(self.primary, "checkout", "-q", "main")
+        self.git(self.primary, "commit", "--allow-empty", "-qm", "local")
+        before = self.git(self.primary, "rev-parse", "main")
+        cp = self.invoke("new", "blocked", "--sync")
+        self.assert_code(cp, 2)
+        self.assertIn("diverged", json.loads(cp.stdout)["error"])
+        self.git(self.primary, "branch", "--unset-upstream")
+        self.assert_code(self.invoke("new", "blocked", "--sync"), 2)
+        self.assertEqual(self.git(self.primary, "rev-parse", "main"), before)
+        self.assertFalse((self.primary / ".worktrees/blocked").exists())
+
+    def test_local_ahead_is_never_published_with_task(self):
+        self.git(self.primary, "commit", "--allow-empty", "-qm", "unrelated")
+        before = self.git(self.origin, "rev-parse", "main")
+        cp = self.invoke("new", "ahead", "--sync")
+        self.assert_code(cp, 0)
+        self.assertEqual(json.loads(cp.stdout)["ahead"], 1)
+        target = self.primary / ".worktrees/ahead"
+        self.git(target, "commit", "--allow-empty", "-qm", "task")
+        result = self.invoke("done", "--dir", str(target))
+        self.assert_code(result, 2)
+        self.assertFalse(json.loads(result.stdout)["pushed"])
+        self.assertTrue(target.is_dir())
+        self.assertEqual(before, self.git(self.origin, "rev-parse", "main"))
+
+    def test_rejected_push_resumes_without_a_second_merge(self):
+        target = self.task()
+        self.git(self.primary, "remote", "set-url", "--push", "origin", str(self.base / "missing.git"))
+        cp = self.invoke("done", "--dir", str(target))
+        self.assert_code(cp, 2)
+        report = json.loads(cp.stdout)
+        self.assertTrue(report["merged"])
+        self.assertFalse(report["pushed"] or report["cleaned"])
+        self.git(self.primary, "remote", "set-url", "--push", "origin", str(self.origin))
+        retry = self.invoke("done", "--dir", str(target))
+        self.assert_code(retry, 0)
+        self.assertEqual(self.git(self.origin, "rev-parse", "main").strip(), report["revision"])
+        self.assertFalse(target.exists())
 
     def test_new_supports_extended_conventional_commit_types(self):
         result = self.invoke("new", "--type", "refactor", "clean-engine")

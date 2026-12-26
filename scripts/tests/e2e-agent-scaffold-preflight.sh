@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# e2e-agent-scaffold-preflight.sh — fail-closed preflight and subagent-import suite for v2.
+# e2e-agent-scaffold-preflight.sh — fail-closed preflight and subagent-import suite.
 #
 # Usage: bash scripts/tests/e2e-agent-scaffold-preflight.sh [-h|--help]
 # Exit 0 = all checks passed, 1 = failure. Needs git, bash, and Python 3.8+.
@@ -185,7 +185,7 @@ check "conflicting CLAUDE.md + AGENTS.md exits 2" test "$?" = 2
 check "conflicting CLAUDE.md untouched" grep -qF "Different Claude" "$CC/CLAUDE.md"
 
 printf 'AGENTS.md\n' > "$CC/CLAUDE.md"
-( cd "$CC" && bash "$H" apply --profile light ) >/dev/null 2>&1
+( cd "$CC" && bash "$H" apply --no-worktree ) >/dev/null 2>&1
 check "placeholder CLAUDE.md materializes cleanly" test "$?" = 0
 check "placeholder CLAUDE.md is now a real symlink" test -L "$CC/CLAUDE.md"
 

@@ -3,7 +3,6 @@
 
 Modes:
   --guard   PreToolUse guard blocking edits to the primary worktree (exit 2 on block)
-  --budget  PostToolUse advisory warning when AGENTS.md exceeds line/char budgets
   --paths   Print resolved edited file paths (one per line) for project format hooks
 """
 
@@ -26,7 +25,7 @@ GITBASH_DRIVE = re.compile(r"^/([A-Za-z])(?:/(.*))?$")
 PATCH_FILE = re.compile(r"^\*\*\* (?:(?:Add|Update|Delete) File|Move to): (.+)$")
 HEAD_REF = "ref: refs/heads/"
 GIT_ENV_STRIP = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_PREFIX")
-PROTECTED_OVERRIDE_RELPATHS = frozenset({".agents/allow-trunk-edit", ".claude/allow-trunk-edit"})
+PROTECTED_OVERRIDE_RELPATHS = frozenset({".agents/allow-trunk-edit"})
 CASE_INSENSITIVE_OS = os.name == "nt" or sys.platform == "darwin"
 _CYGPATH_AVAILABLE: Optional[bool] = None
 
@@ -323,33 +322,15 @@ def read_branch(git_dir: str) -> str:
 
 
 def allow_trunk_edit(worktree_root: str) -> Tuple[bool, str]:
-    candidates = (
-        os.path.join(worktree_root, ".agents", "allow-trunk-edit"),
-        os.path.join(worktree_root, ".claude", "allow-trunk-edit"),
-    )
-    stale_flag = ""
-    now = time.time()
-    for flag in candidates:
-        if not os.path.isfile(flag):
-            continue
-        try:
-            mtime = os.path.getmtime(flag)
-        except OSError:
-            continue
-        if now - mtime <= 7200:
-            return True, flag
-        if not stale_flag:
-            stale_flag = flag
-    return False, stale_flag
-
-
-def path_is_under(root: str, path: str) -> bool:
+    flag = os.path.join(worktree_root, ".agents", "allow-trunk-edit")
     try:
-        rel = os.path.relpath(canonical(path), canonical(root))
-    except ValueError:
-        return False
-    normalized = rel.replace("\\", "/")
-    return normalized != ".." and not normalized.startswith("../")
+        if os.path.islink(flag) or not os.path.isfile(flag):
+            return False, ""
+        if 0 <= time.time() - os.path.getmtime(flag) <= 7200:
+            return True, flag
+    except OSError:
+        return False, ""
+    return False, flag
 
 
 def run_guard(data: Dict[object, object]) -> int:
@@ -426,142 +407,32 @@ def run_guard(data: Dict[object, object]) -> int:
     return blocked
 
 
-def env_int(name: str, default: int) -> int:
-    raw = os.environ.get(name)
-    if not raw:
-        return default
-    try:
-        return int(raw)
-    except ValueError:
-        return default
-
-
-def is_authority_doc(path: str) -> bool:
-    name = os.path.basename(path.rstrip("\\/"))
-    if CASE_INSENSITIVE_OS:
-        return name.casefold() in ("agents.md", "claude.md")
-    return name in ("AGENTS.md", "CLAUDE.md")
-
-
-def resolve_contract(path: str) -> Optional[str]:
-    real = resolve_target(path)
-    return real if os.path.isfile(real) else None
-
-
-def run_budget(data: Dict[object, object]) -> int:
-    if not any(is_authority_doc(item) for item in raw_paths(data)):
-        return 0
-    max_root_lines = env_int("AUTHORITY_DOC_MAX_ROOT", 320)
-    max_nested_lines = env_int("AUTHORITY_DOC_MAX_NESTED", 120)
-    max_root_chars = env_int("AUTHORITY_DOC_MAX_ROOT_CHARS", 25600)
-    max_nested_chars = env_int("AUTHORITY_DOC_MAX_NESTED_CHARS", 9600)
-    proj = project_root()
-    proj_ident = git_identity(proj) if proj is not None else None
-    if proj is None or proj_ident is None:
-        return 0
-    proj_common = canonical(proj_ident[2])
-
-    warnings: List[str] = []
-    seen: Set[str] = set()
-    for file_path in edited_paths(data):
-        if not is_authority_doc(file_path) or not os.path.lexists(file_path):
-            continue
-        ident = git_identity(file_path)
-        if ident is None or canonical(ident[2]) != proj_common:
-            continue
-        real = resolve_contract(file_path)
-        if real is None:
-            continue
-        root_real = os.path.realpath(ident[0])
-        if not path_is_under(root_real, real):
-            continue
-        real_key = canonical(real)
-        if real_key in seen:
-            continue
-        seen.add(real_key)
-        try:
-            with open(real, encoding="utf-8") as handle:
-                text = handle.read()
-        except (OSError, UnicodeDecodeError):
-            continue
-        lines = text.count("\n") + (0 if not text or text.endswith("\n") else 1)
-        chars = len(text)
-        rel = os.path.relpath(real, root_real).replace("\\", "/")
-        is_root_doc = (rel.casefold() == "agents.md") if CASE_INSENSITIVE_OS else (rel == "AGENTS.md")
-        if is_root_doc:
-            line_budget, char_budget = max_root_lines, max_root_chars
-        else:
-            line_budget, char_budget = max_nested_lines, max_nested_chars
-        parts: List[str] = []
-        if lines > line_budget:
-            parts.append(f"{lines} lines (budget {line_budget}, +{lines - line_budget} over)")
-        if chars > char_budget:
-            parts.append(f"{chars} characters (budget {char_budget}, +{chars - char_budget} over)")
-        if parts:
-            warnings.append(f"{rel} -- {'; '.join(parts)}")
-
-    if not warnings:
-        return 0
-    msg = (
-        "Authoritative-doc budget exceeded -- AGENTS.md is an ENTRY POINT, not a detail dump:\n"
-        + "".join(f"  - {item}\n" for item in warnings)
-        + "Keep the contract lean: move detail into docs/ and link to it; leave inline only "
-        "important, frequently-needed points. Trim back under the relevant budget, or raise "
-        "the matching AUTHORITY_DOC_MAX_* override if the budget is genuinely too low."
-    )
-    sys.stdout.write(
-        json.dumps(
-            {
-                "hookSpecificOutput": {
-                    "hookEventName": "PostToolUse",
-                    "additionalContext": msg,
-                }
-            },
-            separators=(",", ":"),
-            ensure_ascii=False,
-        )
-        + "\n"
-    )
-    return 0
-
-
 def main() -> int:
     configure_stdio()
     if sys.version_info < (3, 8):
         if "--guard" in sys.argv[1:]:
             sys.stderr.write("trunk_edit_guard: Python 3.8+ is required; blocking the edit\n")
             return 2
-        if "--budget" in sys.argv[1:]:
-            return 0
         return 3
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--guard", action="store_true", help="run the primary-worktree PreToolUse guard")
-    mode.add_argument("--budget", action="store_true", help="run the AGENTS.md PostToolUse budget advisor")
     mode.add_argument("--paths", action="store_true", help="print resolved edited paths one per line")
     args = parser.parse_args()
     try:
         data = read_payload()
         if args.guard:
             return run_guard(data)
-        if args.budget:
-            return run_budget(data)
         for path in edited_paths(data):
             print(path)
         return 0
     except PayloadError as exc:
-        if args.budget:
-            sys.stderr.write("authority_doc_budget: could not parse hook input; advisory skipped\n")
-            return 0
         if args.guard:
             sys.stderr.write("trunk_edit_guard: cannot parse hook input safely; blocking the edit\n")
             return 2
         sys.stderr.write(f"hooks: {exc}\n")
         return 2
     except Exception as exc:
-        if args.budget:
-            sys.stderr.write(f"authority_doc_budget: unexpected error ({exc}); advisory skipped\n")
-            return 0
         if args.guard:
             sys.stderr.write(f"trunk_edit_guard: unexpected error ({exc}); blocking the edit\n")
             return 2

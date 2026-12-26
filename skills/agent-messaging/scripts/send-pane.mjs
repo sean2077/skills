@@ -1,15 +1,10 @@
-import crypto from "node:crypto";
+import { buildFilePointerMessage, DEFAULT_SPILL_BYTES, spillMessage } from "./message-body.mjs";
 import {
-  chmodSync,
   existsSync,
   lstatSync,
-  mkdirSync,
   readFileSync,
   realpathSync,
-  renameSync,
-  statSync,
   unlinkSync,
-  writeFileSync,
 } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -20,20 +15,16 @@ import {
   extractLastAssistantText,
   instanceKeyFromSocket,
   listRegisteredPanes,
-  pruneStaleFiles,
   registerSelfPane,
   resolvePaneTarget,
   sanitizePaneRecord,
 } from "./pane-registry.mjs";
 
-const LARGE_MESSAGE_BYTES = 2048;
-const DEFAULT_SPILL_BYTES = 2048;
-const SUMMARY_MAX_LINES = 5;
-const SUMMARY_MAX_CHARS = 400;
-
+const LARGE_MESSAGE_BYTES = DEFAULT_SPILL_BYTES;
 const usage = [
   "Usage: node send-pane.mjs (--pane <id> | --name <session> | --session <id>) [--socket <sock>]",
   "         [--check] [--fallback-terminal] [--allow-busy] [--require-idle] [--inline-large]",
+  "         [--delegate]  Request one reply and spill long local tasks to a file.",
   "         [--from-transcript [--transcript-path <path>]]",
   "         [--file-pointer <path> [--summary <text>]]",
   "         [--auto-file-pointer [--spill-bytes <N>] [--spill-dir <dir>]]",
@@ -104,6 +95,9 @@ function parseArgs(argv) {
       inlineLarge = true;
     } else if (arg === "--from-transcript") {
       fromTranscript = true;
+    } else if (arg === "--delegate") {
+      armReplySelf = true;
+      autoFilePointer = true;
     } else if (arg === "--auto-file-pointer") {
       autoFilePointer = true;
     } else if (arg === "--keep-callback") {
@@ -202,7 +196,7 @@ function parseArgs(argv) {
     transcriptPath,
     filePointer,
     summary,
-    autoFilePointer,
+    autoFilePointer: autoFilePointer && !inlineLarge,
     spillBytes,
     spillDir,
     armReplyTo,
@@ -235,65 +229,6 @@ function readMessageText(source, env) {
     return { error: "Supply a UTF-8 file, - for stdin, --from-transcript, --file-pointer, or MESSAGE" };
   }
   return { content };
-}
-
-function buildCompactSummary(text) {
-  const lines = String(text || "")
-    .split(/\r?\n/)
-    .map(line => line.trim())
-    .filter(line => line.length > 0)
-    .slice(0, SUMMARY_MAX_LINES);
-  let joined = lines.join("\n");
-  if (joined.length > SUMMARY_MAX_CHARS) {
-    joined = joined.slice(0, SUMMARY_MAX_CHARS - 3).trimEnd() + "...";
-  }
-  return joined;
-}
-
-function writeSpillFileAtomic(dir, content, platform = process.platform) {
-  // Only set permissions on newly created directories; --spill-dir may be shared.
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const filename = `msg-${Date.now()}-${crypto.randomBytes(4).toString("hex")}.md`;
-  const targetPath = path.resolve(dir, filename);
-  const tmpPath = path.resolve(dir, `.tmp.${process.pid}.${crypto.randomBytes(6).toString("hex")}`);
-  try {
-    writeFileSync(tmpPath, content, { encoding: "utf8", mode: 0o600, flag: "wx" });
-    if (platform !== "win32") {
-      try {
-        chmodSync(tmpPath, 0o600);
-      } catch {
-        // Best-effort mode hardening.
-      }
-    }
-    renameSync(tmpPath, targetPath);
-    pruneStaleFiles(dir, { prefix: "msg-", suffix: ".md" });
-    return targetPath;
-  } catch (error) {
-    try {
-      unlinkSync(tmpPath);
-    } catch {
-      // Ignore cleanup failure.
-    }
-    throw error;
-  }
-}
-
-function buildFilePointerMessage(filePath, summary) {
-  const absPath = path.resolve(filePath);
-  let st;
-  try {
-    st = statSync(absPath);
-  } catch {
-    return { error: `File pointer target does not exist: ${absPath}` };
-  }
-  if (!st.isFile()) {
-    return { error: `File pointer target is not a regular file: ${absPath}` };
-  }
-  const cleanSummary = typeof summary === "string" && summary.trim() ? summary.trim() : null;
-  const content = cleanSummary
-    ? `[File pointer (${st.size} bytes): ${absPath}]\nSummary: ${cleanSummary}`
-    : `[File pointer (${st.size} bytes): ${absPath}]\nRead this file directly.`;
-  return { content, absPath, size: st.size };
 }
 
 function scrubSecrets(text, secrets) {
@@ -547,7 +482,9 @@ async function runCli() {
         ? path.resolve(opts.spillDir)
         : path.join(os.homedir(), "tmp", "handoff", "auto");
       try {
-        spilledTo = writeSpillFileAtomic(dir, messageText, process.platform);
+        const spill = spillMessage(dir, messageText);
+        spilledTo = spill.file;
+        messageText = spill.content;
       } catch {
         return {
           ok: false,
@@ -562,8 +499,6 @@ async function runCli() {
         };
       }
       originalBytes = rawBytes;
-      const summaryText = buildCompactSummary(messageText);
-      messageText = `[Full message (${rawBytes} bytes) saved to: ${spilledTo}]\nSummary:\n${summaryText}`;
     }
 
     if (opts.armReplyTo !== null || opts.armReplySelf) {
@@ -676,13 +611,11 @@ async function runCli() {
       }
       armedCallbackPath = null;
     }
+    if (armedCallbackPath && res.payload) res.payload.callback_armed = true;
     if (res.payload && res.exitCode === 0) {
       if (spilledTo) {
         res.payload.spilled_to = spilledTo;
         res.payload.original_bytes = originalBytes;
-      }
-      if (armedCallbackPath) {
-        res.payload.callback_armed = true;
       }
       if (!opts.checkOnly && !opts.keepCallback) {
         try {

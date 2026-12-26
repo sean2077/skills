@@ -21,7 +21,7 @@ npx --yes skills@1.5.17 add /absolute/path/to/skills --skill agent-scaffold -a c
 
 Repeat `--skill` and `-a` for selective installs; quote `'*'`. Relative local sources need `./` or `../`. [Installer semantics](docs/compatibility.md#installer-semantics) covers discovery-only checks, global scope, and safe removal. **Project-scope removal from this catalog checkout can delete product files.**
 
-Installing `agent-scaffold` makes the skill available; it does not initialize the consumer's harness. Its [entry point](skills/agent-scaffold/SKILL.md) starts with a read-only plan. Full setup installs pure-Python runtime tools under `.agents/tools/` and lean generic guides under `.agents/conventions/` by default (`--no-conventions` to omit, `--release` to include release tools), records switches in the managed `AGENTS.md` block, and adopts existing project guidance; `upgrade` migrates v1 scaffolds to v2 in one shot. Host trust and hook approval remain separate from installation.
+Installing `agent-scaffold` makes the [skill](skills/agent-scaffold/SKILL.md) available. Use `plan` for a preview, `apply` for setup or `upgrade` to refresh a current-format project. Both writes include verification. Worktrees and two on-demand guides default on. Release tooling is opt-in. See the [breaking transition](docs/agent-scaffold-design.md#breaking-transition) before replacing a previous installation. Host trust and hook approval are separate.
 
 ## Catalog
 

@@ -3,7 +3,7 @@
 #
 # Usage: bash scripts/e2e-agent-scaffold.sh [-h|--help]
 # Exercises real Git repositories, real symlinks, Python discovery fallback,
-# pure-Python runtime tools, hooks, subagent import/projection, and v1->v2 migration.
+# pure-Python runtime tools, hooks, subagent import/projection, and feature switches.
 # Exit 0 = all checks passed, 1 = failure. Needs git, bash, and Python 3.8+.
 set -uo pipefail
 
@@ -81,12 +81,12 @@ echo "== 2. Fresh apply, real symlinks, verify, idempotency =="
 A="$work/fresh-default"
 init_repo "$A"
 if [ "${AGENT_SCAFFOLD_E2E_REQUIRE_SYMLINKS:-0}" = "1" ]; then
-  ( cd "$A" && bash "$H" doctor --json ) > "$work/doctor.json" 2>&1
+  ( cd "$A" && bash "$H" doctor ) > "$work/doctor.json" 2>&1
   check "mandatory real-symlink doctor passes" run_py -c 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); assert d["ok"] is True' "$work/doctor.json"
 fi
-( cd "$A" && bash "$H" plan --json ) > "$work/plan.json" 2>&1
-check "plan --json exits 0" test "$?" = 0
-check "plan --json parses schema v2" run_py -c 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); assert d["schema_version"]==2 and d["apply_mode"]=="apply" and d["conventions"] is True and d["release"] is False' "$work/plan.json"
+( cd "$A" && bash "$H" plan ) > "$work/plan.json" 2>&1
+check "plan exits 0" test "$?" = 0
+check "plan selects apply" run_py -c 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); assert d["ok"] and d["action"]=="apply"' "$work/plan.json"
 
 ( cd "$A" && bash "$H" apply --release ) > "$work/apply.out" 2>&1
 check "apply --release exits 0" test "$?" = 0
@@ -96,7 +96,7 @@ check "hooks.py installed" test -f "$A/.agents/tools/hooks.py"
 check "relink-skills.py installed" test -f "$A/.agents/tools/relink-skills.py"
 check "release runtime installed" test -f "$A/.agents/tools/release/reference.md"
 check "no .sh files in installed .agents/" test -z "$(find "$A/.agents" -type f -name '*.sh')"
-check "verify passes after apply" bash -c "cd \"$A\" && bash \"$H\" verify --json >/dev/null"
+check "verify passes after apply" bash -c "cd \"$A\" && bash \"$H\" verify >/dev/null"
 
 # Skill relinking & third-party preservation
 mkdir -p "$A/.agents/skills/demo-skill" "$A/.claude/skills/third-party-dir"
@@ -108,7 +108,7 @@ check "relink-skills.py preserves unrelated third-party entry" test -f "$A/.clau
 ( cd "$A" && run_py .agents/tools/relink-skills.py --check ) >/dev/null 2>&1
 check "relink-skills.py --check passes" test "$?" = 0
 
-echo "== 3. Hooks (--guard, --budget, --paths) & worktree.py lifecycle =="
+echo "== 3. Hooks (--guard, --paths) & worktree.py lifecycle =="
 git -C "$A" add -A && git -C "$A" commit -q -m "chore: install scaffold"
 run_py -c 'import json,sys; print(json.dumps({"cwd":sys.argv[1],"tool_input":{"file_path":"README.md"}}))' "$A" \
   | run_py -X utf8 "$A/.agents/tools/hooks.py" --guard >"$work/guard.out" 2>&1
@@ -133,20 +133,20 @@ check "worktree directory removed after done" test ! -e "$WT"
 check "worktree.py remove cleans PR worktree without merge" test "$?" = 0
 check "pr-wt directory removed" test ! -e "$A/.worktrees/pr-wt"
 
-echo "== 4. CLAUDE.md adoption & light profile =="
+echo "== 4. CLAUDE.md adoption without worktree support =="
 L="$work/adopt-light"
 init_repo "$L"
 printf '# Existing Claude Contract\nKeep this prose.\n' > "$L/CLAUDE.md"
 git -C "$L" add CLAUDE.md && git -C "$L" commit -q -m "add CLAUDE.md"
-( cd "$L" && bash "$H" apply --profile light --no-conventions ) >/dev/null 2>&1
-check "light apply adopting CLAUDE.md exits 0" test "$?" = 0
+( cd "$L" && bash "$H" apply --no-worktree --no-conventions ) >/dev/null 2>&1
+check "unguarded apply adopting CLAUDE.md exits 0" test "$?" = 0
 check "AGENTS.md preserves CLAUDE.md prose" grep -qF "Keep this prose." "$L/AGENTS.md"
 check "CLAUDE.md replaced with symlink" test -L "$L/CLAUDE.md"
-check "light omits worktree.py" test ! -e "$L/.agents/tools/worktree.py"
+check "--no-worktree omits worktree.py" test ! -e "$L/.agents/tools/worktree.py"
 check "no-conventions omits .agents/conventions" test ! -e "$L/.agents/conventions"
 # Staging the adopted symlink updates git index mode from 100644 to 120000 before verify.
 git -C "$L" add AGENTS.md CLAUDE.md
-check "light verify passes after staging adopted symlink" bash -c "cd \"$L\" && bash \"$H\" verify >/dev/null"
+check "unguarded verify passes after staging adopted symlink" bash -c "cd \"$L\" && bash \"$H\" verify >/dev/null"
 
 echo "== 5. Subagent extensible schema & import =="
 S="$work/subagent-ext"
@@ -163,9 +163,12 @@ maxTurns: 8
 
 Check API compatibility carefully.
 EOF
-( cd "$S" && bash "$H" apply --profile light ) >"$work/subagent-apply.out" 2>&1
+( cd "$S" && bash "$H" apply --no-worktree ) >"$work/subagent-apply.out" 2>&1
 check "apply with extensible hand-authored Claude agent exits 0" test "$?" = 0
-check "apply adopts extensible Claude agent with digits in name" test -f "$S/.agents/subagents/api-v2-reviewer/metadata.json"
+check "apply leaves host-specific file alone" test ! -e "$S/.codex/agents/api-v2-reviewer.toml"
+run_py "$IMPORTER" --repo "$S" >"$work/subagent-import.out" 2>&1
+check "explicit import succeeds" test "$?" = 0
+check "import adopts extensible Claude agent with digits in name" test -f "$S/.agents/subagents/api-v2-reviewer/metadata.json"
 check "permissionMode preserved in projection" grep -qF 'permissionMode: "plan"' "$S/.claude/agents/api-v2-reviewer.md"
 check "maxTurns preserved in projection" grep -qF 'maxTurns: 8' "$S/.claude/agents/api-v2-reviewer.md"
 check "Codex projection generated" test -f "$S/.codex/agents/api-v2-reviewer.toml"

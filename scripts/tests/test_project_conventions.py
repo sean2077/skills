@@ -63,10 +63,10 @@ class ProjectConventionPreservationTests(unittest.TestCase):
     def invoke(self, mode, *, expected=0, cwd=None, extra=()):
         args = [self.bash_bin, INSTALLER.as_posix(), mode]
         if mode != "doctor":
-            args.extend(["--profile", "light"])
+            args.append("--no-worktree")
         args.extend(extra)
         if mode in ("plan", "doctor", "verify"):
-            args.append("--json")
+            args.append("--verbose")
         cp = subprocess.run(args, cwd=str(cwd or self.root), env=self.env,
                             capture_output=True, text=True, encoding="utf-8", timeout=180)
         self.assertEqual(expected, cp.returncode, cp.stdout + cp.stderr)

@@ -2,6 +2,8 @@
 
 **Send to Codex now when possible; fall back to queue only when the live route is unavailable and no message was submitted.** Use [`steer-codex.mjs --auto`](#send) for ordinary CLI and Desktop delivery: it steers the active turn or starts one when idle, and falls back to [queue once](#queue-fallback) if the live route is unavailable. Set the receiver's explicit `TARGET_CODEX_HOME` for local fallback even when using a custom live endpoint.
 
+Use `--delegate` with `--auto` or `--queue` for a task. It requests one reply and enables automatic file pointers for a local receiver with no custom endpoint. Use explicit `--auto-file-pointer` only if the receiver can read the same paths. Check `callback_armed` separately. A failed callback setup after submission does not justify sending again. For notifications, skip callbacks and pickup checks.
+
 Mode selection:
 - `--auto`: default send-now with pre-submission queue fallback.
 - `--queue`: skip the live socket/WebSocket probe and queue directly (avoids a wasted `codex app-server proxy` launch when targeting a Windows private-stdio Desktop with `TARGET_CODEX_HOME`, while keeping `--arm-reply-self`, `--auto-file-pointer`, `--verify-pickup`, and `-q`).
@@ -31,7 +33,7 @@ For authenticated direct `ws://` or `wss://` endpoints (such as `codex app-serve
 
 1. **Handle the existing message.** In the receiving Desktop chat, find it in the queue above the composer and use **Steer** if offered. This can apply the existing item to the current turn. During compaction, Desktop may have to wait. [Desktop queue controls](https://learn.chatgpt.com/docs/prompting#steering-and-queuing) · [Compaction behavior](https://learn.chatgpt.com/docs/changelog?date=2026-10-15)
 2. **Check the route for the next message.** Desktop's **Settings → General → Follow-up behavior** controls its composer. The external `codex queue` command always adds a queued item. Use [the read-only check](#check-the-live-route) to diagnose whether the sender can reach the live chat. Check the existing queue or turn before resending the same text. [CLI queue command](https://learn.chatgpt.com/docs/developer-commands#codex-queue)
-3. **For recurring sends.** A private stdio Desktop (always used by default on Windows Desktop, where `CODEX_APP_SERVER_USE_LOCAL_DAEMON` is ignored) falls back to [local queue](#queue-fallback) with the receiver's home; pass `--verify-pickup` to distinguish prompt consumption from busy, interrupted, or unloaded threads. For automatic live delivery into a busy turn, connect Desktop and the sender to the same reachable App Server via `CODEX_APP_SERVER_WS_URL`.
+3. **For recurring sends.** A private stdio Desktop (always used by default on Windows Desktop, where `CODEX_APP_SERVER_USE_LOCAL_DAEMON` is ignored) falls back to [local queue](#queue-fallback) with the receiver's home; when confirmation matters, pass `--verify-pickup` to distinguish prompt consumption from busy, interrupted, or unloaded threads. For automatic live delivery into a busy turn, connect Desktop and the sender to the same reachable App Server via `CODEX_APP_SERVER_WS_URL`.
 
 ### Connect Desktop and the sender to one server
 

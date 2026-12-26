@@ -1,8 +1,10 @@
 # Line Endings (`.gitattributes` & `.editorconfig`)
 
-## What `agent-scaffold` manages
+## Scope
 
-- **`.gitattributes` managed block** (`# agent-scaffold:line-endings:start` ... `# agent-scaffold:line-endings:end`) is prepended at the top:
+In an empty checkout, seed repository defaults. In an existing project retain its defaults and editor configuration, including previously adopted defaults. Require LF only for managed runtime, notice and convention files. Run a full project audit only on request.
+
+- **`.gitattributes` managed block** (`# agent-scaffold:line-endings:start` ... `# agent-scaffold:line-endings:end`) is prepended in an empty checkout:
   ```gitattributes
   * text=auto eol=lf
   *.[bB][aA][tT] text eol=crlf
@@ -10,7 +12,7 @@
   ```
   Plus managed `eol=lf` lines for `.agents/tools/*.py` (and `.agents/conventions/*.md`, `.agents/tools/release/*` when enabled).
 - **Precedence**: Git applies the **last** matching rule in `.gitattributes` and nested `.gitattributes` files win over root rules — so project exceptions below the managed block are always preserved.
-- **`.editorconfig`**: seeded only when missing; project-owned thereafter. Align editor EOL overrides with any `.gitattributes` exceptions.
+- **`.editorconfig`**: seeded only in empty projects when missing; project-owned thereafter. Align editor EOL overrides with any `.gitattributes` exceptions.
 - **No implicit renormalization**: installation never runs `git add --renormalize` or rewrites working-tree files.
 
 ## Exact-byte fixtures & exceptions
@@ -20,7 +22,7 @@
 
 ## Authorized EOL migration
 
-When `verify` reports `eol.tracked-crlf` (tracked files stored with CRLF in the Git index under an `eol=lf` rule):
+When an audit finds files stored with CRLF under an `eol=lf` rule, check the intended scope first.
 
 1. Inspect affected files first:
    ```bash
