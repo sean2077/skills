@@ -10,5 +10,3 @@ Follow the target checkout's authority documents. Run these commands from its ro
 | Refresh managed files | Use the catalog's `agent-scaffold upgrade`. Preserve custom guidance outside the managed block. Review host trust and changed hook definitions separately. |
 
 Keep one owner per worktree. Switching directories leaves session permissions and loaded instructions unchanged. Give peers the target path and revision. When worktrees are enabled, run `python .agents/tools/worktree.py remove --dir <path>` from outside for merged PRs or authorized discards. Use `cleanup` only for an empty, unregistered residue after releasing locks.
-
-Test and terminology guidance adapted from Matt Pocock's skills. See [the MIT notice](NOTICE.md).

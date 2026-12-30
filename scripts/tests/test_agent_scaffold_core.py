@@ -40,6 +40,7 @@ class ManifestAndJsonTests(unittest.TestCase):
         manifest = CORE.load_manifest()
         self.assertEqual(manifest["schema_version"], 3)
         self.assertIn(".agents/conventions/git.md", manifest["retired_assets"])
+        self.assertIn(".agents/NOTICE.md", manifest["retired_assets"])
         self.assertTrue(all(len(v) == 64 for v in manifest["retired_assets"].values()))
         with self.assertRaises(CORE.CoreError):
             CORE._safe_relative("../escape", "asset")

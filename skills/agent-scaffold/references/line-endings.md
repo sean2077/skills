@@ -2,7 +2,7 @@
 
 ## Scope
 
-In an empty checkout, seed repository defaults. In an existing project retain its defaults and editor configuration, including previously adopted defaults. Require LF only for managed runtime, notice and convention files. Run a full project audit only on request.
+In an empty checkout, seed repository defaults. In an existing project retain its defaults and editor configuration, including previously adopted defaults. Require LF only for managed runtime and convention files. Run a full project audit only on request.
 
 - **`.gitattributes` managed block** (`# agent-scaffold:line-endings:start` ... `# agent-scaffold:line-endings:end`) is prepended in an empty checkout:
   ```gitattributes
