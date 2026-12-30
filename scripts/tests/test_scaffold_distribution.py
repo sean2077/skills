@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Retained distribution and attribution checks; not model-performance claims."""
+"""Retained distribution checks; not model-performance claims."""
 from __future__ import annotations
 import os
 import shutil
@@ -11,8 +11,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 from catalog_core import errors
-from contracts.agent_scaffold import (REQUIRED_PATHS, NOTICE_MARKERS, MIT_LICENSE_TEXT,
-                                      validate_agent_scaffold_contract)
+from contracts.agent_scaffold import REQUIRED_PATHS, validate_agent_scaffold_contract
 from validate_skills import validate_category_references
 
 
@@ -41,27 +40,6 @@ class ScaffoldDistributionTests(unittest.TestCase):
                 validate_agent_scaffold_contract(self.skill)
                 self.assertTrue(errors)
                 path.write_bytes(data)
-
-    def test_both_adaptations_retain_attribution(self):
-        path = self.skill / "NOTICE.md"
-        text = " ".join(path.read_text().split())
-        for marker in NOTICE_MARKERS:
-            with self.subTest(marker=marker):
-                self.assertIn(marker, text)
-                path.write_text(text.replace(marker, "removed"))
-                errors.clear()
-                validate_agent_scaffold_contract(self.skill)
-                self.assertTrue(errors)
-
-    def test_partial_license_cannot_pass_by_markers_only(self):
-        path = self.skill / "NOTICE.md"
-        text = " ".join(path.read_text().split())
-        self.assertIn(MIT_LICENSE_TEXT, text)
-        fragment = "including without limitation the rights to use, copy, modify, merge, publish,"
-        self.assertIn(fragment, text)
-        path.write_text(text.replace(fragment, ""))
-        validate_agent_scaffold_contract(self.skill)
-        self.assertTrue(any("complete MIT" in error for error in errors))
 
     def test_equivalent_skill_prose_does_not_fail_distribution(self):
         (self.skill / "SKILL.md").write_text("# Alternate task guidance\nEquivalent meaning.\n")

@@ -114,13 +114,6 @@
       "executable": false
     },
     {
-      "id": "convention.notice",
-      "source": "NOTICE.md",
-      "target": ".agents/NOTICE.md",
-      "strategy": "copy",
-      "executable": false
-    },
-    {
       "id": "seed.skills-readme",
       "source": "assets/scaffold/agents-skills.README.md",
       "target": ".agents/skills/README.md",
@@ -148,7 +141,8 @@
     ".agents/conventions/specs.md": "fe7d4dbd06b8fdbaa5e674c56cbbc6c1b5583cd6e1c4c939ea607e8bce42baa6",
     ".agents/conventions/terminology.md": "f0d6fd09fa7f1547665ae3f07fb8afd39625f480ef6d1f2bd3ce502a341517ad",
     ".agents/conventions/git.md": "71b10a5fd2244f926295723229ca68554fc1f1f32263ed169eb0e715c9dee2ff",
-    ".agents/conventions/NOTICE.md": "b8859d592184b8d81bb0502f2371e5bc135810407c87537dff81a5a2677ad287"
+    ".agents/conventions/NOTICE.md": "b8859d592184b8d81bb0502f2371e5bc135810407c87537dff81a5a2677ad287",
+    ".agents/NOTICE.md": "b8859d592184b8d81bb0502f2371e5bc135810407c87537dff81a5a2677ad287"
   },
   "line_invariants": [
     {
@@ -172,8 +166,7 @@
       "id": "contract.gitattributes",
       "target": ".gitattributes",
       "lines": [
-        ".agents/tools/*.py text eol=lf",
-        ".agents/NOTICE.md text eol=lf"
+        ".agents/tools/*.py text eol=lf"
       ]
     },
     {

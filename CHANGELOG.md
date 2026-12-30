@@ -27,6 +27,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Remove `skills/agent-scaffold/NOTICE.md` and retire `.agents/NOTICE.md` now that the adapted testing and terminology guides have been removed from `agent-scaffold`. Existing installations with an unmodified `.agents/NOTICE.md` clean it up on `agent-scaffold upgrade`; remove any stale notice link from seeded `.agents/README.md` if present.
 - Route CLI design and formal documentation maintenance directly from the installed authority document. Keep project commands, regression quality and affected documentation updates visible without loading additional general guides.
 - Let `agent-executors` start Claude with its local configuration by default. Pass `--profile deepseek` to keep the previous settings file, or supply a local wrapper or profile manager with `-- <program> [args...]` for either harness.
 - Restrict `agent-executors` to explicit user invocation only (`/agent-executors`, `$agent-executors`, or an explicit WezTerm executor-tab request; never auto-triggered, defaulting to native subagents), add Codex `agents/openai.yaml` (`policy.allow_implicit_invocation: false`), and document Claude Code local `skillOverrides` (`"user-invocable-only"`) and Antigravity description-based boundaries without adding non-standard `SKILL.md` frontmatter.

@@ -28,4 +28,3 @@ On full setup, add missing project facts outside the managed block. Include freq
 - [Platform and worktree recovery](references/platform-support.md)
 - [Line endings](references/line-endings.md)
 - [Reports and errors](references/diagnostics.md)
-- [Attribution](NOTICE.md)

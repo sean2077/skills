@@ -65,7 +65,7 @@ Test observable behavior against independent expectations. Regression tests shou
 | `git.md` | Retire the file. Keep user work protection and delivery authority visible. Use project and user rules for commit style, trailers and publication. |
 | `terminology.md` | Retire the file. Put lookup examples and glossary creation guidance in setup references. Project terminology stays with its owner. |
 | `specs.md` and `docs.md` | Retire `specs.md`. Combine formal records and restructuring in `docs.md`. Protect status, unresolved decisions, normative strength, units, unique rationale, dated evidence, ownership and links during moves and retirement. |
-| [Third-party notices](../skills/agent-scaffold/NOTICE.md) | Preserve attribution with retained adaptations, including material moved into a different file. Ensure the notice remains reachable in each relevant distribution. |
+| Third-party notices (`NOTICE.md`) | Preserve attribution with retained adaptations, including material moved into a different file. Ensure the notice remains reachable in each relevant distribution. |
 
 ## Installation
 
